@@ -329,11 +329,18 @@ impl<'a> Visitor<'a> for Mysql<'a> {
     /// WHERE (`crabbywilderness`.`id`)
     /// IN (SELECT `t1`.`id` FROM `crabbywilderness` AS `t1`
     /// INNER JOIN `breakabletomatoes` AS `j` ON `j`.`id` = `t1`.`id2`)
+    ///
+    /// Do not wrap when the subquery is correlated with the write target
+    /// (outer column refs). MariaDB rejects those refs inside a derived
+    /// table (error 1054). Callers that still need a MySQL-safe shape for
+    /// correlated filters should select matching keys first (see
+    /// sql-query-builder's MySQL relation write wrap).
     fn visit_sub_selection(&mut self, query: SelectQuery<'a>) -> visitor::Result {
         match query {
             SelectQuery::Select(select) => {
                 if let Some(table) = &self.target_table
                     && select.tables.contains(table)
+                    && !select_correlates_with_target(&select, table)
                 {
                     let tmp_name = "tmp_subselect_table";
                     let tmp_table = Table::from(*select).alias(tmp_name);
@@ -739,6 +746,169 @@ fn get_target_table<'a>(query: &Query<'a>) -> Option<Table<'a>> {
     }
 }
 
+/// True when `select` references `target` through a column qualification that
+/// is not one of the select's own FROM aliases. That is the correlated shape
+/// MariaDB rejects inside `tmp_subselect_table`.
+fn select_correlates_with_target(select: &Select<'_>, target: &Table<'_>) -> bool {
+    let local_aliases: Vec<Option<&str>> = select
+        .tables
+        .iter()
+        .filter(|table| *table == target)
+        .map(|table| table.alias.as_deref())
+        .collect();
+
+    if let Some(conditions) = &select.conditions
+        && condition_tree_refs_target_outside_aliases(conditions, target, &local_aliases)
+    {
+        return true;
+    }
+
+    for join in &select.joins {
+        if join_refs_target_outside_aliases(join, target, &local_aliases) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn join_refs_target_outside_aliases(join: &Join<'_>, target: &Table<'_>, local_aliases: &[Option<&str>]) -> bool {
+    match join {
+        Join::Inner(data) | Join::Left(data) | Join::Right(data) | Join::Full(data) => {
+            condition_tree_refs_target_outside_aliases(&data.conditions, target, local_aliases)
+        }
+    }
+}
+
+fn condition_tree_refs_target_outside_aliases(
+    tree: &ConditionTree<'_>,
+    target: &Table<'_>,
+    local_aliases: &[Option<&str>],
+) -> bool {
+    match tree {
+        ConditionTree::And(exprs) | ConditionTree::Or(exprs) => exprs
+            .iter()
+            .any(|expr| expression_refs_target_outside_aliases(expr, target, local_aliases)),
+        ConditionTree::Not(expr) | ConditionTree::Single(expr) => {
+            expression_refs_target_outside_aliases(expr, target, local_aliases)
+        }
+        ConditionTree::NoCondition | ConditionTree::NegativeCondition => false,
+    }
+}
+
+fn expression_refs_target_outside_aliases(
+    expr: &Expression<'_>,
+    target: &Table<'_>,
+    local_aliases: &[Option<&str>],
+) -> bool {
+    match &expr.kind {
+        ExpressionKind::Column(column) => column_refs_target_outside_aliases(column, target, local_aliases),
+        ExpressionKind::Row(row) => row
+            .values
+            .iter()
+            .any(|value| expression_refs_target_outside_aliases(value, target, local_aliases)),
+        ExpressionKind::ConditionTree(tree) => condition_tree_refs_target_outside_aliases(tree, target, local_aliases),
+        ExpressionKind::Compare(compare) => compare_refs_target_outside_aliases(compare, target, local_aliases),
+        ExpressionKind::Value(inner) => expression_refs_target_outside_aliases(inner, target, local_aliases),
+        ExpressionKind::Op(op) => sql_op_refs_target_outside_aliases(op, target, local_aliases),
+        ExpressionKind::Selection(_)
+        | ExpressionKind::Function(_)
+        | ExpressionKind::Asterisk(_)
+        | ExpressionKind::Values(_)
+        | ExpressionKind::Parameterized(_)
+        | ExpressionKind::ParameterizedRow(_)
+        | ExpressionKind::RawValue(_)
+        | ExpressionKind::Default => false,
+    }
+}
+
+fn sql_op_refs_target_outside_aliases(op: &SqlOp<'_>, target: &Table<'_>, local_aliases: &[Option<&str>]) -> bool {
+    match op {
+        SqlOp::Add(left, right)
+        | SqlOp::Sub(left, right)
+        | SqlOp::Mul(left, right)
+        | SqlOp::Div(left, right)
+        | SqlOp::Rem(left, right) => {
+            expression_refs_target_outside_aliases(left, target, local_aliases)
+                || expression_refs_target_outside_aliases(right, target, local_aliases)
+        }
+    }
+}
+
+fn compare_refs_target_outside_aliases(
+    compare: &Compare<'_>,
+    target: &Table<'_>,
+    local_aliases: &[Option<&str>],
+) -> bool {
+    match compare {
+        Compare::Equals(left, right)
+        | Compare::NotEquals(left, right)
+        | Compare::LessThan(left, right)
+        | Compare::LessThanOrEquals(left, right)
+        | Compare::GreaterThan(left, right)
+        | Compare::GreaterThanOrEquals(left, right)
+        | Compare::In(left, right)
+        | Compare::NotIn(left, right)
+        | Compare::Like(left, right)
+        | Compare::NotLike(left, right)
+        | Compare::Matches(left, right)
+        | Compare::NotMatches(left, right)
+        | Compare::Raw(left, _, right) => {
+            expression_refs_target_outside_aliases(left, target, local_aliases)
+                || expression_refs_target_outside_aliases(right, target, local_aliases)
+        }
+        Compare::Null(expr)
+        | Compare::NotNull(expr)
+        | Compare::Any(expr)
+        | Compare::All(expr) => expression_refs_target_outside_aliases(expr, target, local_aliases),
+        Compare::Between(value, left, right) | Compare::NotBetween(value, left, right) => {
+            expression_refs_target_outside_aliases(value, target, local_aliases)
+                || expression_refs_target_outside_aliases(left, target, local_aliases)
+                || expression_refs_target_outside_aliases(right, target, local_aliases)
+        }
+        Compare::JsonCompare(json) => json_compare_refs_target_outside_aliases(json, target, local_aliases),
+        // Nested EXISTS/NOT EXISTS are visited separately; their correlation is
+        // checked when those subselects are rendered.
+        Compare::Exists(_) | Compare::NotExists(_) => false,
+    }
+}
+
+fn json_compare_refs_target_outside_aliases(
+    json: &JsonCompare<'_>,
+    target: &Table<'_>,
+    local_aliases: &[Option<&str>],
+) -> bool {
+    match json {
+        JsonCompare::ArrayContains(left, right) | JsonCompare::ArrayNotContains(left, right) => {
+            expression_refs_target_outside_aliases(left, target, local_aliases)
+                || expression_refs_target_outside_aliases(right, target, local_aliases)
+        }
+        JsonCompare::TypeEquals(expr, json_type) | JsonCompare::TypeNotEquals(expr, json_type) => {
+            expression_refs_target_outside_aliases(expr, target, local_aliases)
+                || matches!(
+                    json_type,
+                    JsonType::ColumnRef(column) if column_refs_target_outside_aliases(column, target, local_aliases)
+                )
+        }
+    }
+}
+
+fn column_refs_target_outside_aliases(
+    column: &Column<'_>,
+    target: &Table<'_>,
+    local_aliases: &[Option<&str>],
+) -> bool {
+    let Some(table) = column.table.as_ref() else {
+        return false;
+    };
+
+    if table != target {
+        return false;
+    }
+
+    !local_aliases.contains(&table.alias.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::ast::*;
@@ -1119,4 +1289,90 @@ mod tests {
             sql
         );
     }
+
+    /// Correlated EXISTS keeps outer column refs; wrapping those in
+    /// `tmp_subselect_table` breaks MariaDB (error 1054), so Quaint leaves them
+    /// unwrapped. sql-query-builder selects matching keys first on MySQL/MariaDB
+    /// so MySQL still avoids error 1093.
+    #[test]
+    fn test_correlated_exists_subselect_is_not_wrapped_for_update() {
+        let table = "Node";
+        let related = Select::from_table(table.alias("t0"))
+            .column(("t0", "id"))
+            .so_that(
+                Column::from(("t0", "rootId"))
+                    .equals(1)
+                    .and(Row::from(vec![Column::from((table, "parentId"))]).equals(Row::from(vec![Column::from((
+                        "t0", "id",
+                    ))])))
+                    .and(Column::from(("t0", "id")).is_not_null()),
+            );
+
+        let exists = ConditionTree::from(Compare::Exists(Box::new(related.into())));
+        let update = Update::table(table)
+            .set("flag", 1)
+            .so_that(Column::from((table, "rootId")).equals(1).or(exists));
+
+        let (sql, _) = Mysql::build(update).unwrap();
+
+        assert_eq!(
+            sql,
+            "UPDATE `Node` SET `flag` = ? WHERE (`Node`.`rootId` = ? OR EXISTS(SELECT `t0`.`id` FROM `Node` AS `t0` WHERE (`t0`.`rootId` = ? AND (`Node`.`parentId`) = (`t0`.`id`) AND `t0`.`id` IS NOT NULL)))"
+        );
+        assert!(!sql.contains("tmp_subselect_table"));
+    }
+
+    /// Uncorrelated self-table subselects are still wrapped for MySQL error 1093.
+    #[test]
+    fn test_uncorrelated_self_subselect_is_still_wrapped() {
+        let table = "Node";
+        let related = Select::from_table(table.alias("t0"))
+            .column(("t0", "id"))
+            .so_that(Column::from(("t0", "rootId")).equals(1).and(Column::from(("t0", "id")).is_not_null()));
+
+        let update = Update::table(table).set("flag", 1).so_that(
+            Row::from(vec![Column::from((table, "parentId"))]).in_selection(related),
+        );
+
+        let (sql, _) = Mysql::build(update).unwrap();
+
+        assert_eq!(
+            sql,
+            "UPDATE `Node` SET `flag` = ? WHERE (`Node`.`parentId`) IN (SELECT `tmp_subselect_table`.* FROM (SELECT `t0`.`id` FROM `Node` AS `t0` WHERE (`t0`.`rootId` = ? AND `t0`.`id` IS NOT NULL)) AS `tmp_subselect_table`)"
+        );
+    }
+
+    /// Selecting keys into a derived table first makes the correlation bind to the
+    /// inner FROM. MariaDB accepts this shape (and MySQL does too).
+    #[test]
+    fn test_key_set_wrapper_avoids_outer_ref_in_derived_table() {
+        let table = "Node";
+        let related = Select::from_table(table.alias("t0"))
+            .column(("t0", "id"))
+            .so_that(
+                Column::from(("t0", "rootId"))
+                    .equals(1)
+                    .and(Row::from(vec![Column::from((table, "parentId"))]).equals(Row::from(vec![Column::from((
+                        "t0", "id",
+                    ))])))
+                    .and(Column::from(("t0", "id")).is_not_null()),
+            );
+
+        let exists = ConditionTree::from(Compare::Exists(Box::new(related.into())));
+        let matching = Select::from_table(table)
+            .column((table, "id"))
+            .so_that(Column::from((table, "rootId")).equals(1).or(exists));
+
+        let update = Update::table(table)
+            .set("flag", 1)
+            .so_that(Row::from(vec![Column::from((table, "id"))]).in_selection(matching));
+
+        let (sql, _) = Mysql::build(update).unwrap();
+
+        assert_eq!(
+            sql,
+            "UPDATE `Node` SET `flag` = ? WHERE (`Node`.`id`) IN (SELECT `tmp_subselect_table`.* FROM (SELECT `Node`.`id` FROM `Node` WHERE (`Node`.`rootId` = ? OR EXISTS(SELECT `t0`.`id` FROM `Node` AS `t0` WHERE (`t0`.`rootId` = ? AND (`Node`.`parentId`) = (`t0`.`id`) AND `t0`.`id` IS NOT NULL)))) AS `tmp_subselect_table`)"
+        );
+    }
 }
+

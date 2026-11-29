@@ -14,10 +14,12 @@ pub fn update_many_from_filter(
     ctx: &Context<'_>,
 ) -> Query<'static> {
     let update = write::build_update_and_set_query(model, args, None, ctx);
-    let filter_condition = limit::wrap_with_limit_subquery_if_needed(
+    let force_key_set = limit::should_wrap_mysql_relation_write(&filter, ctx);
+    let filter_condition = limit::wrap_write_filter_subquery_if_needed(
         model,
         FilterBuilder::without_top_level_joins().visit_filter(filter, ctx),
         limit,
+        force_key_set,
         ctx,
     );
 

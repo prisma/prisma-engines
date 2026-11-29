@@ -1,4 +1,4 @@
-use crate::limit::wrap_with_limit_subquery_if_needed;
+use crate::limit::{should_wrap_mysql_relation_write, wrap_write_filter_subquery_if_needed};
 use crate::{Context, model_extensions::*, sql_trace::SqlTraceComment};
 use crate::{FilterBuilder, update};
 use itertools::Itertools;
@@ -261,14 +261,21 @@ pub fn generate_delete_statements(
     limit: Option<usize>,
     ctx: &Context<'_>,
 ) -> Vec<Query<'static>> {
+    let force_key_set = should_wrap_mysql_relation_write(&record_filter.filter, ctx);
     let filter_condition = FilterBuilder::without_top_level_joins().visit_filter(record_filter.filter.clone(), ctx);
 
     // If we have selectors, then we must chunk the mutation into multiple if necessary and add the ids to the filter.
     if let Some(selectors) = record_filter.selectors.as_deref() {
         let slice = &selectors[..limit.unwrap_or(selectors.len()).min(selectors.len())];
-        delete_many_from_ids_and_filter(model, slice, filter_condition, limit, ctx)
+        delete_many_from_ids_and_filter(model, slice, filter_condition, limit, force_key_set, ctx)
     } else {
-        vec![delete_many_from_filter(model, filter_condition, limit, ctx)]
+        vec![delete_many_from_filter(
+            model,
+            filter_condition,
+            limit,
+            force_key_set,
+            ctx,
+        )]
     }
 }
 
@@ -291,9 +298,11 @@ pub fn delete_many_from_filter(
     model: &Model,
     filter_condition: ConditionTree<'static>,
     limit: Option<usize>,
+    force_key_set: bool,
     ctx: &Context<'_>,
 ) -> Query<'static> {
-    let filter_condition = wrap_with_limit_subquery_if_needed(model, filter_condition, limit, ctx);
+    let filter_condition =
+        wrap_write_filter_subquery_if_needed(model, filter_condition, limit, force_key_set, ctx);
 
     Delete::from_table(model.as_table(ctx))
         .so_that(filter_condition)
@@ -306,6 +315,7 @@ pub fn delete_many_from_ids_and_filter(
     ids: &[SelectionResult],
     filter_condition: ConditionTree<'static>,
     limit: Option<usize>,
+    force_key_set: bool,
     ctx: &Context<'_>,
 ) -> Vec<Query<'static>> {
     let columns: Vec<_> = ModelProjection::from(model.shard_aware_primary_identifier())
@@ -313,7 +323,13 @@ pub fn delete_many_from_ids_and_filter(
         .collect();
 
     super::chunked_conditions(&columns, ids, ctx, |conditions| {
-        delete_many_from_filter(model, conditions.and(filter_condition.clone()), limit, ctx)
+        delete_many_from_filter(
+            model,
+            conditions.and(filter_condition.clone()),
+            limit,
+            force_key_set,
+            ctx,
+        )
     })
 }
 
