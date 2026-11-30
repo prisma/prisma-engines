@@ -1,0 +1,17 @@
+{
+  "modelName": "Employee",
+  "action": "updateOne",
+  "query": {
+    "arguments": {
+      "where": {
+        "id": 2,
+        "manager": { "is": { "id": 1 } }
+      },
+      "data": { "managerId": 1 }
+    },
+    "selection": {
+      "id": true,
+      "managerId": true
+    }
+  }
+}

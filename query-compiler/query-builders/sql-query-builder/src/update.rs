@@ -14,10 +14,12 @@ pub fn update_many_from_filter(
     ctx: &Context<'_>,
 ) -> Query<'static> {
     let update = write::build_update_and_set_query(model, args, None, ctx);
-    let filter_condition = limit::wrap_with_limit_subquery_if_needed(
+    let force_key_set = limit::should_wrap_mysql_relation_write(&filter, ctx);
+    let filter_condition = limit::wrap_write_filter_subquery_if_needed(
         model,
         FilterBuilder::without_top_level_joins().visit_filter(filter, ctx),
         limit,
+        force_key_set,
         ctx,
     );
 
@@ -41,11 +43,18 @@ pub fn update_many_from_ids_and_filter(
     selected_fields: Option<&ModelProjection>,
     ctx: &Context<'_>,
 ) -> Vec<Query<'static>> {
-    let filter_condition = FilterBuilder::without_top_level_joins().visit_filter(filter, ctx);
-
     if selections.is_empty() {
         return vec![];
     }
+
+    let force_key_set = limit::should_wrap_mysql_relation_write(&filter, ctx);
+    let filter_condition = limit::wrap_write_filter_subquery_if_needed(
+        model,
+        FilterBuilder::without_top_level_joins().visit_filter(filter, ctx),
+        None,
+        force_key_set,
+        ctx,
+    );
 
     let update = write::build_update_and_set_query(model, args, selected_fields, ctx);
     write::chunk_update_with_ids(update, model, selections, filter_condition, ctx)
@@ -59,7 +68,15 @@ pub fn update_one_with_selection(
     selected_fields: &ModelProjection,
     ctx: &Context<'_>,
 ) -> Update<'static> {
-    let cond = FilterBuilder::without_top_level_joins().visit_filter(build_update_one_filter(record_filter), ctx);
+    let force_key_set = limit::should_wrap_mysql_relation_write(&record_filter.filter, ctx);
+    let filter = build_update_one_filter(record_filter);
+    let cond = limit::wrap_write_filter_subquery_if_needed(
+        model,
+        FilterBuilder::without_top_level_joins().visit_filter(filter, ctx),
+        None,
+        force_key_set,
+        ctx,
+    );
     write::build_update_and_set_query(model, args, Some(selected_fields), ctx).so_that(cond)
 }
 

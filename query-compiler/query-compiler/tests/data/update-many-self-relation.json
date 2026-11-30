@@ -1,0 +1,18 @@
+{
+  "modelName": "Employee",
+  "action": "updateMany",
+  "query": {
+    "arguments": {
+      "where": {
+        "OR": [
+          { "id": 1 },
+          { "manager": { "is": { "id": 1 } } }
+        ]
+      },
+      "data": { "managerId": 1 }
+    },
+    "selection": {
+      "count": true
+    }
+  }
+}

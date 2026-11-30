@@ -1,0 +1,21 @@
+{
+  "modelName": "Employee",
+  "action": "updateMany",
+  "query": {
+    "arguments": {
+      "where": {
+        "managed": {
+          "some": {
+            "managed": {
+              "some": { "id": 1 }
+            }
+          }
+        }
+      },
+      "data": { "managerId": 1 }
+    },
+    "selection": {
+      "count": true
+    }
+  }
+}
