@@ -747,8 +747,10 @@ fn get_target_table<'a>(query: &Query<'a>) -> Option<Table<'a>> {
 }
 
 /// True when `select` references `target` through a column qualification that
-/// is not one of the select's own FROM aliases. That is the correlated shape
-/// MariaDB rejects inside `tmp_subselect_table`.
+/// is not one of the select's own FROM aliases, or through any ancestor alias
+/// (for example nested relation EXISTS using `t0` while the write target is
+/// still `Employee`). That is the correlated shape MariaDB rejects inside
+/// `tmp_subselect_table`.
 fn select_correlates_with_target(select: &Select<'_>, target: &Table<'_>) -> bool {
     let local_aliases: Vec<Option<&str>> = select
         .tables
@@ -756,6 +758,10 @@ fn select_correlates_with_target(select: &Select<'_>, target: &Table<'_>) -> boo
         .filter(|table| *table == target)
         .map(|table| table.alias.as_deref())
         .collect();
+
+    if select_refs_nonlocal_table_qualifiers(select) {
+        return true;
+    }
 
     if let Some(conditions) = &select.conditions
         && condition_tree_refs_target_outside_aliases(conditions, target, &local_aliases)
@@ -770,6 +776,162 @@ fn select_correlates_with_target(select: &Select<'_>, target: &Table<'_>) -> boo
     }
 
     false
+}
+
+/// Relation filter visitors qualify outer columns with short aliases (`t0`, `t1`)
+/// rather than the write target's real name. Those ancestor aliases must count as
+/// correlation so we do not wrap the subselect in `tmp_subselect_table`.
+fn select_refs_nonlocal_table_qualifiers(select: &Select<'_>) -> bool {
+    let mut local_names = Vec::new();
+    for table in &select.tables {
+        push_table_local_names(table, &mut local_names);
+    }
+    for join in &select.joins {
+        match join {
+            Join::Inner(data) | Join::Left(data) | Join::Right(data) | Join::Full(data) => {
+                push_table_local_names(&data.table, &mut local_names);
+            }
+        }
+    }
+
+    if let Some(conditions) = &select.conditions
+        && condition_tree_refs_nonlocal_qualifier(conditions, &local_names)
+    {
+        return true;
+    }
+
+    for join in &select.joins {
+        match join {
+            Join::Inner(data) | Join::Left(data) | Join::Right(data) | Join::Full(data) => {
+                if condition_tree_refs_nonlocal_qualifier(&data.conditions, &local_names) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn push_table_local_names<'a>(table: &'a Table<'_>, local_names: &mut Vec<&'a str>) {
+    if let Some(alias) = table.alias.as_deref() {
+        local_names.push(alias);
+    }
+    match &table.typ {
+        crate::ast::TableType::Table(name) => local_names.push(name.as_ref()),
+        crate::ast::TableType::JoinedTable(pair) => local_names.push(pair.0.as_ref()),
+        crate::ast::TableType::Query(_) | crate::ast::TableType::Values(_) => {}
+    }
+}
+
+fn condition_tree_refs_nonlocal_qualifier(tree: &ConditionTree<'_>, local_names: &[&str]) -> bool {
+    match tree {
+        ConditionTree::And(exprs) | ConditionTree::Or(exprs) => exprs
+            .iter()
+            .any(|expr| expression_refs_nonlocal_qualifier(expr, local_names)),
+        ConditionTree::Not(expr) | ConditionTree::Single(expr) => {
+            expression_refs_nonlocal_qualifier(expr, local_names)
+        }
+        ConditionTree::NoCondition | ConditionTree::NegativeCondition => false,
+    }
+}
+
+fn expression_refs_nonlocal_qualifier(expr: &Expression<'_>, local_names: &[&str]) -> bool {
+    match &expr.kind {
+        ExpressionKind::Column(column) => column_refs_nonlocal_qualifier(column, local_names),
+        ExpressionKind::Row(row) => row
+            .values
+            .iter()
+            .any(|value| expression_refs_nonlocal_qualifier(value, local_names)),
+        ExpressionKind::ConditionTree(tree) => condition_tree_refs_nonlocal_qualifier(tree, local_names),
+        ExpressionKind::Compare(compare) => compare_refs_nonlocal_qualifier(compare, local_names),
+        ExpressionKind::Value(inner) => expression_refs_nonlocal_qualifier(inner, local_names),
+        ExpressionKind::Op(op) => match op.as_ref() {
+            SqlOp::Add(left, right)
+            | SqlOp::Sub(left, right)
+            | SqlOp::Mul(left, right)
+            | SqlOp::Div(left, right)
+            | SqlOp::Rem(left, right) => {
+                expression_refs_nonlocal_qualifier(left, local_names)
+                    || expression_refs_nonlocal_qualifier(right, local_names)
+            }
+        },
+        ExpressionKind::Selection(_)
+        | ExpressionKind::Function(_)
+        | ExpressionKind::Asterisk(_)
+        | ExpressionKind::Values(_)
+        | ExpressionKind::Parameterized(_)
+        | ExpressionKind::ParameterizedRow(_)
+        | ExpressionKind::RawValue(_)
+        | ExpressionKind::Default => false,
+    }
+}
+
+fn compare_refs_nonlocal_qualifier(compare: &Compare<'_>, local_names: &[&str]) -> bool {
+    match compare {
+        Compare::Equals(left, right)
+        | Compare::NotEquals(left, right)
+        | Compare::LessThan(left, right)
+        | Compare::LessThanOrEquals(left, right)
+        | Compare::GreaterThan(left, right)
+        | Compare::GreaterThanOrEquals(left, right)
+        | Compare::In(left, right)
+        | Compare::NotIn(left, right)
+        | Compare::Like(left, right)
+        | Compare::NotLike(left, right)
+        | Compare::Matches(left, right)
+        | Compare::NotMatches(left, right)
+        | Compare::Raw(left, _, right) => {
+            expression_refs_nonlocal_qualifier(left, local_names)
+                || expression_refs_nonlocal_qualifier(right, local_names)
+        }
+        Compare::Null(expr)
+        | Compare::NotNull(expr)
+        | Compare::Any(expr)
+        | Compare::All(expr) => expression_refs_nonlocal_qualifier(expr, local_names),
+        Compare::Between(value, left, right) | Compare::NotBetween(value, left, right) => {
+            expression_refs_nonlocal_qualifier(value, local_names)
+                || expression_refs_nonlocal_qualifier(left, local_names)
+                || expression_refs_nonlocal_qualifier(right, local_names)
+        }
+        Compare::JsonCompare(json) => match json {
+            JsonCompare::ArrayContains(left, right) | JsonCompare::ArrayNotContains(left, right) => {
+                expression_refs_nonlocal_qualifier(left, local_names)
+                    || expression_refs_nonlocal_qualifier(right, local_names)
+            }
+            JsonCompare::TypeEquals(expr, json_type) | JsonCompare::TypeNotEquals(expr, json_type) => {
+                expression_refs_nonlocal_qualifier(expr, local_names)
+                    || matches!(
+                        json_type,
+                        JsonType::ColumnRef(column) if column_refs_nonlocal_qualifier(column, local_names)
+                    )
+            }
+        },
+        Compare::Exists(_) | Compare::NotExists(_) => false,
+    }
+}
+
+fn column_refs_nonlocal_qualifier(column: &Column<'_>, local_names: &[&str]) -> bool {
+    let Some(table) = column.table.as_ref() else {
+        return false;
+    };
+
+    let Some(name) = table_qualifier_name(table) else {
+        return false;
+    };
+
+    !local_names.contains(&name)
+}
+
+fn table_qualifier_name<'a>(table: &'a Table<'_>) -> Option<&'a str> {
+    if let Some(alias) = table.alias.as_deref() {
+        return Some(alias);
+    }
+    match &table.typ {
+        crate::ast::TableType::Table(name) => Some(name.as_ref()),
+        crate::ast::TableType::JoinedTable(pair) => Some(pair.0.as_ref()),
+        crate::ast::TableType::Query(_) | crate::ast::TableType::Values(_) => None,
+    }
 }
 
 fn join_refs_target_outside_aliases(join: &Join<'_>, target: &Table<'_>, local_aliases: &[Option<&str>]) -> bool {

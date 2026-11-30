@@ -1,0 +1,20 @@
+---
+source: query-compiler/query-compiler/tests/mysql_relation_writes.rs
+expression: pretty
+snapshot_kind: text
+---
+dataMap {
+    id: Int (id)
+    managerId: Int? (managerId)
+}
+let 0 = unique (query «UPDATE `Employee` SET `managerId` = $1 WHERE (`Employee`.`id`) IN (SELECT `tmp_subselect_table`.*
+                       FROM (SELECT `Employee`.`id` FROM `Employee` WHERE (`Employee`.`id` = $2 AND EXISTS(SELECT
+                       `t0`.`id` FROM `Employee` AS `t0` WHERE (`t0`.`id` = $3 AND (`Employee`.`managerId`) =
+                       (`t0`.`id`) AND `t0`.`id` IS NOT NULL)))) AS `tmp_subselect_table`) RETURNING `Employee`.`id`,
+                       `Employee`.`managerId`»
+                params [const(BigInt(1)), const(BigInt(2)), const(BigInt(1))])
+in let 0 = validate (get 0)
+       [ rowCountNeq 0
+       ] orRaise "MISSING_RECORD"
+   in ();
+   get 0

@@ -1,0 +1,12 @@
+---
+source: query-compiler/query-compiler/tests/mysql_relation_writes.rs
+expression: pretty
+snapshot_kind: text
+---
+dataMap affectedRows
+execute «UPDATE `Employee` SET `managerId` = $1 WHERE (`Employee`.`id`) IN (SELECT `tmp_subselect_table`.* FROM (SELECT
+         `Employee`.`id` FROM `Employee` WHERE EXISTS(SELECT `t0`.`managerId` FROM `Employee` AS `t0` WHERE
+         (EXISTS(SELECT `t1`.`managerId` FROM `Employee` AS `t1` WHERE (`t1`.`id` = $2 AND (`t0`.`id`) =
+         (`t1`.`managerId`) AND `t1`.`managerId` IS NOT NULL)) AND (`Employee`.`id`) = (`t0`.`managerId`) AND
+         `t0`.`managerId` IS NOT NULL))) AS `tmp_subselect_table`)»
+params [const(BigInt(1)), const(BigInt(1))]
