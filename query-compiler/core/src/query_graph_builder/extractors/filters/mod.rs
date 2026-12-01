@@ -126,6 +126,8 @@ where
                             _ => unreachable!(),
                         };
 
+                        let is_empty_group = filters.is_empty();
+
                         // strip empty filters
                         let filters = filters
                             .into_iter()
@@ -133,12 +135,12 @@ where
                             .collect::<Vec<Filter>>();
 
                         match filters.len() {
-                            0 => match depth {
-                                0 => match filter_kind {
-                                    FilterGrouping::And => Ok(Filter::and(filters)),
-                                    FilterGrouping::Or => Ok(Filter::or(filters)),
-                                    FilterGrouping::Not => Ok(Filter::not(filters)),
-                                },
+                            0 => match (filter_kind, depth) {
+                                // `OR: []` matches nothing, so it can't be dropped when nested.
+                                (FilterGrouping::Or, _) if is_empty_group => Ok(Filter::or(filters)),
+                                (FilterGrouping::And, 0) => Ok(Filter::and(filters)),
+                                (FilterGrouping::Or, 0) => Ok(Filter::or(filters)),
+                                (FilterGrouping::Not, 0) => Ok(Filter::not(filters)),
                                 _ => Ok(Filter::empty()),
                             },
                             1 => match filter_kind {
