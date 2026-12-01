@@ -21,6 +21,7 @@ impl KingbaseMysql {
             MysqlVisitorHooks {
                 json_build_obj_expr: Some(visit_json_build_obj_expr),
                 raw_json: Some(visit_raw_json),
+                json_comparison_parameter: Some(visit_json_comparison_parameter),
             },
         )?;
         let QueryTemplate {
@@ -77,6 +78,21 @@ fn visit_json_build_obj_expr<'a>(visitor: &mut Mysql<'a>, expr: Expression<'a>) 
 fn visit_raw_json(visitor: &mut Mysql<'_>, value: &serde_json::Value) -> visitor::Result {
     let json = serde_json::to_string(value)?.replace('\'', "''");
     visitor.write(format!("CAST('{json}' AS JSON)"))
+}
+
+fn visit_json_comparison_parameter<'a>(visitor: &mut Mysql<'a>, value: Value<'a>) -> visitor::Result {
+    if matches!(
+        &value.typed,
+        ValueType::Int32(_) | ValueType::Int64(_) | ValueType::Float(_) | ValueType::Double(_) | ValueType::Numeric(_)
+    ) {
+        // The wire protocol otherwise infers text for JSON comparisons. Qualify
+        // numeric to avoid MySQL's default DECIMAL precision and scale.
+        visitor.surround_with("CAST(", " AS pg_catalog.numeric)", |visitor| {
+            visitor.visit_parameterized(value)
+        })
+    } else {
+        visitor.visit_parameterized(value)
+    }
 }
 
 /// Rewrites MySQL MATCH SQL to Kingbase full-text functions while preserving
@@ -742,10 +758,15 @@ mod tests {
     }
 
     #[test]
-    fn json_comparisons_use_mysql_sql_and_scalar_parameters() {
+    fn json_comparisons_preserve_numeric_parameter_types_and_bind_order() {
         for (value, parameter) in [
             (serde_json::json!(1), Value::int64(1)),
             (serde_json::json!(1.25), Value::double(1.25)),
+            (serde_json::json!(-1.25), Value::double(-1.25)),
+            (
+                serde_json::json!(9007199254740993i64),
+                Value::int64(9007199254740993i64),
+            ),
             (serde_json::json!("alice"), Value::text("alice")),
         ] {
             let path: Expression = json_extract(col!("json"), JsonPath::string("$.a"), false).into();
@@ -765,22 +786,32 @@ mod tests {
                     .so_that(condition);
                 let (mysql, mysql_parameters) = Mysql::build(query.clone()).unwrap();
                 let (sql, parameters) = KingbaseMysql::build(query).unwrap();
-                assert_eq!(sql, mysql);
                 assert_eq!(parameters, mysql_parameters);
                 let extract = "JSON_EXTRACT(`json`, ?)";
+                let scalar = if value.is_number() {
+                    "CAST(? AS pg_catalog.numeric)"
+                } else {
+                    "?"
+                };
                 let (comparison, expected_parameters) = if reversed {
                     (
-                        format!("? {sign} {extract}"),
+                        format!("{scalar} {sign} {extract}"),
                         vec![Value::text("before"), parameter.clone(), Value::text("$.a")],
                     )
                 } else {
                     (
-                        format!("{extract} {sign} ?"),
+                        format!("{extract} {sign} {scalar}"),
                         vec![Value::text("before"), Value::text("$.a"), parameter.clone()],
                     )
                 };
                 assert_eq!(sql, format!("SELECT ? FROM `data` WHERE {comparison}"));
                 assert_eq!(parameters, expected_parameters);
+                let native_comparison = if reversed {
+                    format!("? {sign} {extract}")
+                } else {
+                    format!("{extract} {sign} ?")
+                };
+                assert_eq!(mysql, format!("SELECT ? FROM `data` WHERE {native_comparison}"));
             }
         }
     }

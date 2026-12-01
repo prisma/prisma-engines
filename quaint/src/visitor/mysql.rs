@@ -25,6 +25,7 @@ pub struct Mysql<'a> {
 pub(super) struct MysqlVisitorHooks {
     pub json_build_obj_expr: Option<for<'a> fn(&mut Mysql<'a>, Expression<'a>) -> visitor::Result>,
     pub raw_json: Option<for<'a> fn(&mut Mysql<'a>, &serde_json::Value) -> visitor::Result>,
+    pub json_comparison_parameter: Option<for<'a> fn(&mut Mysql<'a>, Value<'a>) -> visitor::Result>,
 }
 
 impl<'a> Mysql<'a> {
@@ -101,7 +102,7 @@ impl<'a> Mysql<'a> {
             (left, right) if left.is_extractable_json_value() && right.is_fun_retuning_json() => {
                 let quaint_value = json_to_quaint_value(left.into_json_value().unwrap())?;
 
-                self.visit_parameterized(quaint_value)?;
+                self.visit_json_comparison_parameter(quaint_value)?;
                 self.write(format!(" {sign} "))?;
                 self.visit_expression(right)?;
             }
@@ -111,7 +112,7 @@ impl<'a> Mysql<'a> {
 
                 self.visit_expression(left)?;
                 self.write(format!(" {sign} "))?;
-                self.visit_parameterized(quaint_value)?;
+                self.visit_json_comparison_parameter(quaint_value)?;
             }
             (left, right) => {
                 self.visit_expression(left)?;
@@ -121,6 +122,14 @@ impl<'a> Mysql<'a> {
         }
 
         Ok(())
+    }
+
+    fn visit_json_comparison_parameter(&mut self, value: Value<'a>) -> visitor::Result {
+        if let Some(render) = self.hooks.json_comparison_parameter {
+            render(self, value)
+        } else {
+            self.visit_parameterized(value)
+        }
     }
 
     fn visit_order_by(&mut self, direction: &str, value: Expression<'a>) -> visitor::Result {
