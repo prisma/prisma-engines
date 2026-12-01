@@ -1,0 +1,115 @@
+name: Build and publish Kingbase Schema Engines
+run-name: Build and publish Linux and Windows Schema Engines
+
+on:
+  push:
+    branches: [kingbase]
+    paths:
+      - '**/*.rs'
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/build-engines-kingbase.yml'
+      - '.github/workflows/build-engines-*-kingbase.yml'
+      - '.github/workflows/utils/publishKingbaseArtifacts.sh'
+  workflow_dispatch:
+    inputs:
+      enginesRef:
+        description: 'Engines commit or branch to build and publish'
+        required: true
+        default: 'kingbase'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kingbase-engine-mirror
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-22.04
+    outputs:
+      revision: ${{ steps.revision.outputs.revision }}
+    steps:
+      - name: Check mirror credentials
+        env:
+          MIRROR_TOKEN: ${{ secrets.ENGINES_BINARIES_TOKEN }}
+        run: |
+          if [ -z "$MIRROR_TOKEN" ]; then
+            echo '::error::Set ENGINES_BINARIES_TOKEN with Contents write access to lifeng5210/prisma-engines-binaries.'
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.enginesRef || github.sha }}
+          persist-credentials: false
+
+      - name: Resolve one commit for both platforms
+        id: revision
+        run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: resolve
+    uses: ./.github/workflows/build-engines-linux-kingbase.yml
+    with:
+      enginesRef: ${{ needs.resolve.outputs.revision }}
+
+  build-windows:
+    needs: resolve
+    uses: ./.github/workflows/build-engines-windows-kingbase.yml
+    with:
+      enginesRef: ${{ needs.resolve.outputs.revision }}
+
+  publish:
+    needs: [resolve, build-linux, build-windows]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout publishing scripts
+        uses: actions/checkout@v4
+        with:
+          path: source
+          persist-credentials: false
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: schema-engine-debian-openssl-3.0.x-${{ needs.resolve.outputs.revision }}
+          path: engines-artifacts/debian-openssl-3.0.x
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: schema-engine-windows-${{ needs.resolve.outputs.revision }}
+          path: engines-artifacts/windows
+
+      - name: Upload combined artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: schema-engines-${{ needs.resolve.outputs.revision }}
+          path: engines-artifacts/
+          if-no-files-found: error
+
+      - name: Checkout engine mirror
+        uses: actions/checkout@v4
+        with:
+          repository: lifeng5210/prisma-engines-binaries
+          ref: main
+          path: mirror
+          token: ${{ secrets.ENGINES_BINARIES_TOKEN }}
+
+      - name: Verify and publish artifacts
+        env:
+          ENGINE_REVISION: ${{ needs.resolve.outputs.revision }}
+        run: bash source/.github/workflows/utils/publishKingbaseArtifacts.sh engines-artifacts mirror "$ENGINE_REVISION"
+
+      - name: Report mirror location
+        env:
+          ENGINE_REVISION: ${{ needs.resolve.outputs.revision }}
+        run: |
+          printf 'Mirror repository: https://github.com/lifeng5210/prisma-engines-binaries/tree/main/all_commits/%s\n' "$ENGINE_REVISION" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Download base after Pages deployment: https://lifeng5210.github.io/prisma-engines-binaries/all_commits/%s/\n' "$ENGINE_REVISION" >> "$GITHUB_STEP_SUMMARY"

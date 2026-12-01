@@ -1,0 +1,92 @@
+name: Build Kingbase Schema Engine for Windows
+run-name: Build Windows x64 Schema Engine
+
+on:
+  workflow_call:
+    inputs:
+      enginesRef:
+        description: 'Resolved engines commit to build'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      enginesRef:
+        description: 'Engines commit or branch to build'
+        required: true
+        default: 'kingbase'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      SQLITE_MAX_VARIABLE_NUMBER: 250000
+      SQLITE_MAX_EXPR_DEPTH: 10000
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.enginesRef }}
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: x86_64-pc-windows-msvc
+
+      - name: Build Windows x64 Schema Engine
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p schema-engine-cli
+
+      - name: Verify and package engine
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $revision = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to read engine revision' }
+          $binary = Join-Path $PWD 'target/x86_64-pc-windows-msvc/release/schema-engine.exe'
+          $version = (& $binary --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Engine version check failed' }
+          if ($version -ne "schema-engine-cli $revision") {
+            throw "Engine revision mismatch: $version; expected $revision"
+          }
+          $destination = Join-Path $PWD "target/release-artifacts/all_commits/$revision/windows"
+          New-Item -ItemType Directory -Path $destination -Force | Out-Null
+          $archive = Join-Path $destination 'schema-engine.exe.gz'
+          $source = [System.IO.File]::OpenRead($binary)
+          try {
+            $output = [System.IO.File]::Create($archive)
+            try {
+              $gzip = [System.IO.Compression.GZipStream]::new($output, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+              try { $source.CopyTo($gzip) } finally { $gzip.Dispose() }
+            } finally { $output.Dispose() }
+          } finally { $source.Dispose() }
+          $rawHash = (Get-FileHash $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          $archiveHash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path (Join-Path $destination 'schema-engine.exe.sha256') -Value "$rawHash  schema-engine.exe" -Encoding ascii
+          Set-Content -Path (Join-Path $destination 'schema-engine.exe.gz.sha256') -Value "$archiveHash  schema-engine.exe.gz" -Encoding ascii
+          $source = [System.IO.File]::OpenRead($archive)
+          try {
+            $gzip = [System.IO.Compression.GZipStream]::new($source, [System.IO.Compression.CompressionMode]::Decompress)
+            try {
+              $sha256 = [System.Security.Cryptography.SHA256]::Create()
+              try {
+                $decodedHash = [Convert]::ToHexString($sha256.ComputeHash($gzip)).ToLowerInvariant()
+              } finally { $sha256.Dispose() }
+            } finally { $gzip.Dispose() }
+          } finally { $source.Dispose() }
+          if ($decodedHash -ne $rawHash) { throw 'Decompressed engine checksum mismatch' }
+          "revision=$revision" >> $env:GITHUB_OUTPUT
+          "directory=$destination" >> $env:GITHUB_OUTPUT
+          "Engine: $version" >> $env:GITHUB_STEP_SUMMARY
+          "Mirror directory: all_commits/$revision/windows/" >> $env:GITHUB_STEP_SUMMARY
+          Get-ChildItem $destination
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: schema-engine-windows-${{ steps.package.outputs.revision }}
+          path: ${{ steps.package.outputs.directory }}/*
+          if-no-files-found: error
