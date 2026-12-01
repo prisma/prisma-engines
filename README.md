@@ -1,5 +1,142 @@
 # Prisma Engines
 
+## KingbaseES（KB）适配
+
+本仓库是 Prisma Engines 的金仓 KingbaseES 社区适配版本，提供 `kingbase-mysql` 和 `kingbase-oracle` 两个 provider。配套 CLI、Client 和 JavaScript 驱动适配器位于 [prisma-v7 的 kingbase 分支](https://github.com/lifeng5210/prisma-v7/tree/kingbase)，应用安装与使用方式见该仓库根 README。
+
+| 数据库模式      | Prisma provider   | 适配验证环境    |
+| --------------- | ----------------- | --------------- |
+| MySQL 兼容模式  | `kingbase-mysql`  | R3 V009R003C018 |
+| Oracle 兼容模式 | `kingbase-oracle` | R2 V009R002C016 |
+
+### 适配范围
+
+- PSL：两个 provider 的模型校验、原生类型和连接器能力声明。
+- SQL 构建与渲染：查询 AST、数据库方言、参数和类型处理。
+- Query Compiler：编译 Prisma 查询，输出由 TypeScript 查询解释器通过驱动适配器执行的查询计划。
+- 原生 Schema Engine：金仓表结构内省、迁移 SQL 生成与执行。
+
+Prisma 7 的数据库 URL 在 `prisma.config.ts` 中配置，PSL datasource 中只指定 provider 等模型配置。原生 Schema Engine 通过 CLI 的 `--datasource` JSON 参数接收连接信息，字段为 `url` 和可选的 `shadowDatabaseUrl`。
+
+### 构建与发布概览
+
+KB 发行版包含以下三类产物。原生 Schema Engine 按操作系统分别构建；两个 Wasm 包通过 npm 分发，供配套 CLI 和 Client 使用。
+
+| 产物 | 用途 | 构建与分发方式 |
+| --- | --- | --- |
+| 原生 Schema Engine | 内省、迁移等数据库结构操作 | GitHub Actions 自动构建，上传到引擎镜像 |
+| `@prisma-kb/prisma-schema-wasm` | Schema 解析、校验和格式化 | 单独构建 Wasm 包并发布到 npm |
+| `@prisma-kb/query-compiler-wasm` | 编译 Prisma 查询计划 | 单独构建 Wasm 包并发布到 npm |
+
+原生引擎的版本标识是 **engines 仓库的完整 Git 提交号**，例如镜像中的 `all_commits/<提交号>/`。npm 包使用 **`7.10.0-kb.6` 这样的包版本号**；发布时通过 `@prisma-kb/engines-version` 中的 `prisma.enginesVersion` 将 npm 包关联到对应的原生引擎提交。
+
+### 自动构建和发布原生引擎
+
+总入口为 [build-engines-kingbase.yml](.github/workflows/build-engines-kingbase.yml)，在 Actions 页面显示为 **Build and publish Kingbase Schema Engines**。它会用同一个提交并行构建以下两个平台，全部成功后汇总、校验并上传产物。
+
+| 平台 | 子工作流 | 镜像目录名 |
+| --- | --- | --- |
+| Linux x64、glibc、OpenSSL 3 | [build-engines-linux-kingbase.yml](.github/workflows/build-engines-linux-kingbase.yml) | `debian-openssl-3.0.x` |
+| Windows x64 | [build-engines-windows-kingbase.yml](.github/workflows/build-engines-windows-kingbase.yml) | `windows` |
+
+#### 首次配置
+
+1. 为镜像仓库 `lifeng5210/prisma-engines-binaries` 创建 fine-grained personal access token，只选择该仓库，授予 **Contents: Read and write** 权限。
+2. 在源码仓库 `lifeng5210/prisma-engines` 的 **Settings → Secrets and variables → Actions → New repository secret** 中添加 `ENGINES_BINARIES_TOKEN`，值为上一步生成的令牌。
+3. 在镜像仓库的 **Settings → Pages** 中，将发布源设为 **Deploy from a branch → main → /(root)**。
+4. 将总工作流、两个子工作流和 [发布脚本](.github/workflows/utils/publishKingbaseArtifacts.sh) 提交并推送到源码仓库的 `kingbase` 分支。
+
+令牌授权的目标是镜像仓库，Secret 保存的位置是源码仓库。源码仓库默认的 `GITHUB_TOKEN` 无法代替此跨仓库凭据。
+
+#### 日常发布
+
+1. 将需要发布的 Rust 源码、Cargo 配置或 KB 构建配置提交并推送到 `kingbase` 分支。工作流构建本次推送的提交；仅修改 README 不会触发构建，具体触发路径见总工作流的 `on.push.paths`。
+2. 打开源码仓库的 [Actions 页面](https://github.com/lifeng5210/prisma-engines/actions)，查看 **Build and publish Kingbase Schema Engines**。`build-linux`、`build-windows` 均成功后，`publish` 才会汇总并上传两份产物。
+3. 在 `publish` 任务的 Summary 中取得本次引擎的完整提交号和镜像链接。产物自动提交到 [prisma-engines-binaries](https://github.com/lifeng5210/prisma-engines-binaries) 的 `main` 分支，无需手工下载后再上传。
+4. 等待镜像仓库的 Pages 部署成功，再确认两个平台的压缩包和校验文件都能从镜像站下载。完成后，继续下面的 npm 包发布步骤。
+
+每次发布会在镜像仓库新增以下目录；原始二进制不单独上传，`.sha256` 文件用于校验压缩包和解压后的内容：
+
+```text
+all_commits/<引擎完整提交号>/
+├── debian-openssl-3.0.x/
+│   ├── schema-engine.gz
+│   ├── schema-engine.gz.sha256
+│   └── schema-engine.sha256
+└── windows/
+    ├── schema-engine.exe.gz
+    ├── schema-engine.exe.gz.sha256
+    └── schema-engine.exe.sha256
+```
+
+下载地址为 `https://lifeng5210.github.io/prisma-engines-binaries/all_commits/<引擎完整提交号>/<平台>/<文件名>`。旧提交的产物保留；再次发布相同文件不会创建新提交，同一提交下的文件内容发生变化时会拒绝覆盖。
+
+如需手动指定源码，可在总工作流的 **Run workflow** 中填写 `enginesRef`（完整提交号或分支名）。GitHub 要求手动入口存在于默认分支；使用此方式前，需在默认分支提供总工作流及两个子工作流。单独运行平台子工作流只生成 Actions 下载产物。
+
+当前自动流程生成压缩包和 SHA-256 校验文件，不生成 GPG 签名，也不发布 npm 包。
+
+### 本地构建
+
+本地调试原生引擎或打包 Wasm 时，先获取源码：
+
+```sh
+git clone --branch kingbase https://github.com/lifeng5210/prisma-engines.git
+cd prisma-engines
+```
+
+使用 `rust-toolchain.toml` 固定的 Rust 工具链。原生构建需要对应平台的编译工具；Linux 还需要 OpenSSL 开发库和 `pkg-config`，Windows 使用 MSVC 工具链。
+
+```sh
+cargo build --release --locked -p schema-engine-cli
+```
+
+该命令只构建本机平台的原生引擎。Linux/macOS 产物为 `target/release/schema-engine`，Windows 产物为 `target/release/schema-engine.exe`。需要自动构建并发布两平台产物时，使用上面的总工作流。
+
+#### Wasm 打包
+
+以下为 Bash 命令，需安装 `make`、`jq`，以及与 `Cargo.lock` 中 `wasm-bindgen` 版本匹配的 `wasm-bindgen-cli`。Query Compiler 的 release 构建还需要 Binaryen 的 `wasm-opt` 和 GNU coreutils 的 `numfmt`，确保这些命令在 `PATH` 中可用。
+
+下面以 `7.10.0-kb.6` 为目标版本示例，实际发布时替换为对应 npm 版本号。在需要发布的 engines 提交上执行：
+
+```sh
+rustup target add wasm32-unknown-unknown
+KB_WASM_VERSION=7.10.0-kb.6
+
+# Schema 解析、校验和格式化
+PROFILE=release SCHEMA_WASM_VERSION="$KB_WASM_VERSION" make build-schema-wasm
+
+# Query Compiler，包含 fast/small 两种构建及两个 Kingbase provider
+WASM_BUILD_PROFILE=release QE_WASM_VERSION="$KB_WASM_VERSION" make build-qc-wasm
+```
+
+| npm 包 | 构建产物目录 |
+| --- | --- |
+| `@prisma-kb/prisma-schema-wasm` | `target/prisma-schema-wasm` |
+| `@prisma-kb/query-compiler-wasm` | `query-compiler/query-compiler-wasm/pkg` |
+
+以上命令只生成待发布的包，不会上传 npm。示例显式使用 `release`；省略配置时，Schema Wasm 默认使用 `PROFILE=dev`，Query Compiler 本地构建默认使用 `WASM_BUILD_PROFILE=dev`。
+
+`schema-engine/schema-engine-wasm` 是另一个模块，其构建脚本启用 SQLite 和 PostgreSQL；KB 的迁移与内省使用原生 Schema Engine。
+
+### 配套 npm 包发布顺序
+
+1. 完成原生引擎的自动构建、镜像上传和下载确认，记录引擎提交号。
+2. 在同一源码提交上构建本轮需要更新的 Wasm 包，按目标 npm 版本分别发布。
+3. 在 [prisma-v7 主仓库](https://github.com/lifeng5210/prisma-v7/tree/kingbase) 更新 KB 包版本和 Wasm 依赖，将 `@prisma-kb/engines-version` 的 `prisma.enginesVersion` 设为第 1 步的引擎提交号。
+4. 重新构建并验证 CLI、Client 和适配器，然后按依赖顺序发布本轮需要更新的 npm 包。
+
+原生引擎镜像上线、Wasm 包发布和主仓库 npm 包发布是三个独立步骤；自动原生构建完成后，仍需完成后两步才能交付完整的新版本。
+
+### 兼容性与分发
+
+全文检索接受金仓原生 `tsquery` 表达式，不转换 MySQL Boolean Mode 输入。MySQL 兼容模式使用 `simple` 配置并支持 Prisma 管理的 `@@fulltext` 索引；Oracle 兼容模式使用数据库默认配置，不提供 `@@fulltext`。类型转换、聚合和溢出行为遵循数据库原生规则。
+
+KB 发行版的原生引擎由主仓库的 `@prisma-kb/engines` 按 `@prisma-kb/engines-version` 指定的修订下载，默认镜像为 <https://lifeng5210.github.io/prisma-engines-binaries>。Schema 工具和 Query Compiler 通过各自的 KB Wasm 包分发。
+
+下方保留上游 Prisma Engines 文档；KB 分支的 provider、包名、构建和使用方式以本节为准。
+
+---
+
 [![Schema Engine + sql_schema_describer](https://github.com/prisma/prisma-engines/actions/workflows/test-schema-engine.yml/badge.svg)](https://github.com/prisma/prisma-engines/actions/workflows/test-schema-engine.yml)
 [![Cargo docs](https://github.com/prisma/prisma-engines/actions/workflows/on-push-to-main.yml/badge.svg)](https://github.com/prisma/prisma-engines/actions/workflows/on-push-to-main.yml)
 

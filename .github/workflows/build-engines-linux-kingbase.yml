@@ -1,0 +1,79 @@
+name: Build Kingbase Schema Engine for Linux
+run-name: Build Linux x64 Schema Engine
+
+on:
+  workflow_call:
+    inputs:
+      enginesRef:
+        description: 'Resolved engines commit to build'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      enginesRef:
+        description: 'Engines commit or branch to build'
+        required: true
+        default: 'kingbase'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      SQLITE_MAX_VARIABLE_NUMBER: 250000
+      SQLITE_MAX_EXPR_DEPTH: 10000
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.enginesRef }}
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Build Linux x64 Schema Engine
+        run: cargo build --release --locked -p schema-engine-cli
+
+      - name: Verify and package engine
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=$(git rev-parse HEAD)
+          binary="$GITHUB_WORKSPACE/target/release/schema-engine"
+          version=$("$binary" --version)
+          test "$version" = "schema-engine-cli $revision"
+          ldd "$binary" > "$RUNNER_TEMP/schema-engine-ldd.txt"
+          cat "$RUNNER_TEMP/schema-engine-ldd.txt"
+          if grep -q 'not found' "$RUNNER_TEMP/schema-engine-ldd.txt"; then
+            exit 1
+          fi
+          grep -Eq 'libssl\.so\.3[[:space:]]+=>' "$RUNNER_TEMP/schema-engine-ldd.txt"
+          destination="$GITHUB_WORKSPACE/target/release-artifacts/all_commits/$revision/debian-openssl-3.0.x"
+          mkdir -p "$destination"
+          gzip -n -9 -c "$binary" > "$destination/schema-engine.gz"
+          raw_hash=$(sha256sum "$binary")
+          raw_hash=${raw_hash%% *}
+          printf '%s  schema-engine\n' "$raw_hash" > "$destination/schema-engine.sha256"
+          cd "$destination"
+          sha256sum schema-engine.gz > schema-engine.gz.sha256
+          sha256sum -c schema-engine.gz.sha256
+          decoded_hash=$(gzip -dc schema-engine.gz | sha256sum)
+          test "${decoded_hash%% *}" = "$raw_hash"
+          printf 'revision=%s\ndirectory=%s\n' "$revision" "$destination" >> "$GITHUB_OUTPUT"
+          printf 'Engine: %s\nMirror directory: all_commits/%s/debian-openssl-3.0.x/\n' "$version" "$revision" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh "$destination"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: schema-engine-debian-openssl-3.0.x-${{ steps.package.outputs.revision }}
+          path: ${{ steps.package.outputs.directory }}/*
+          if-no-files-found: error
