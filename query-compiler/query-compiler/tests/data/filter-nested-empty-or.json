@@ -1,0 +1,23 @@
+{
+  "modelName": "User",
+  "action": "findMany",
+  "query": {
+    "arguments": {
+      "where": {
+        "AND": [
+          {
+            "OR": []
+          },
+          {
+            "email": {
+              "startsWith": "a"
+            }
+          }
+        ]
+      }
+    },
+    "selection": {
+      "$scalars": true
+    }
+  }
+}

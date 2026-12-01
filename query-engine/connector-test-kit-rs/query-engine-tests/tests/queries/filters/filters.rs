@@ -234,6 +234,28 @@ mod filter_spec {
     }
 
     #[connector_test]
+    async fn nested_empty_or(runner: Runner) -> TestResult<()> {
+        test_data(&runner).await?;
+
+        insta::assert_snapshot!(
+          &user_uniques(&runner, r#"(where: { AND: [{ OR: [] }, { unique: { gt: 2 }}]})"#).await?,
+          @r###"{"data":{"findManyUser":[]}}"###
+        );
+
+        insta::assert_snapshot!(
+          &user_uniques(&runner, r#"(where: { OR: [{ OR: [] }, { unique: { gt: 2 }}]})"#).await?,
+          @r###"{"data":{"findManyUser":[{"unique":3},{"unique":4}]}}"###
+        );
+
+        insta::assert_snapshot!(
+          &user_uniques(&runner, r#"(where: { NOT: [{ OR: [] }]})"#).await?,
+          @r###"{"data":{"findManyUser":[{"unique":1},{"unique":2},{"unique":3},{"unique":4}]}}"###
+        );
+
+        Ok(())
+    }
+
+    #[connector_test]
     async fn empty_not(runner: Runner) -> TestResult<()> {
         test_data(&runner).await?;
 
