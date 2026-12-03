@@ -181,6 +181,62 @@ mod update_many {
         Ok(())
     }
 
+    fn schema_compound_id() -> String {
+        let schema = indoc! {
+            r#"model TestModel {
+              id1    Int
+              id2    Int
+              optStr String?
+
+              @@id([id1, id2])
+            }"#
+        };
+
+        schema.to_owned()
+    }
+
+    // With emulated relations, `updateMany` reads the ids of the matching records first. For a
+    // compound id the UPDATE matches them one column at a time, i.e. every combination of the read
+    // values, so it has to apply the filter as well to update only the matching records.
+    #[connector_test(schema(schema_compound_id), relation_mode = "prisma", exclude(MongoDb))]
+    async fn update_recs_matching_where_compound_id(runner: Runner) -> TestResult<()> {
+        for (id1, id2) in [(1, 10), (1, 20), (2, 10), (2, 20)] {
+            runner
+                .query(format!(
+                    r#"mutation {{ createOneTestModel(data: {{ id1: {id1}, id2: {id2}, optStr: "old" }}) {{ id1 }} }}"#
+                ))
+                .await?
+                .assert_success();
+        }
+
+        insta::assert_snapshot!(
+          run_query!(&runner, r#"mutation {
+            updateManyTestModel(
+              where: { OR: [{ id1: 1, id2: 10 }, { id1: 2, id2: 20 }] }
+              data: { optStr: { set: "new" } }
+            ) {
+              count
+            }
+          }"#),
+          @r###"{"data":{"updateManyTestModel":{"count":2}}}"###
+        );
+
+        insta::assert_snapshot!(
+          run_query!(
+            &runner,
+            r#"{
+              findManyTestModel(orderBy: [{ id1: asc }, { id2: asc }]) {
+                id1
+                id2
+                optStr
+              }
+            }"#),
+          @r###"{"data":{"findManyTestModel":[{"id1":1,"id2":10,"optStr":"new"},{"id1":1,"id2":20,"optStr":"old"},{"id1":2,"id2":10,"optStr":"old"},{"id1":2,"id2":20,"optStr":"new"}]}}"###
+        );
+
+        Ok(())
+    }
+
     // "An updateMany mutation" should "correctly apply all number operations for Int"
     #[connector_test(exclude(CockroachDb))]
     async fn apply_number_ops_for_int(runner: Runner) -> TestResult<()> {

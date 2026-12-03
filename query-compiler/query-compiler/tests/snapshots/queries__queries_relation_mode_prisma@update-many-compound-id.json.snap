@@ -1,0 +1,27 @@
+---
+source: query-compiler/query-compiler/tests/queries.rs
+expression: pretty
+input_file: query-compiler/query-compiler/tests/data/relation-mode-prisma/update-many-compound-id.json
+---
+transaction
+   dataMap affectedRows
+   let 0 = query «SELECT "public"."Shipment"."orderId",
+                  "public"."Shipment"."line" FROM "public"."Shipment" WHERE
+                  (("public"."Shipment"."orderId" = $1 AND
+                  "public"."Shipment"."line" = $2) OR
+                  ("public"."Shipment"."orderId" = $3 AND
+                  "public"."Shipment"."line" = $4)) OFFSET $5»
+           params [const(BigInt(1)), const(BigInt(10)), const(BigInt(2)),
+                   const(BigInt(20)), const(BigInt(0))]
+   in let 0$orderId = mapField orderId (get 0);
+          0$line = mapField line (get 0)
+      in execute «UPDATE "public"."Shipment" SET "status" = $1 WHERE
+                  ("public"."Shipment"."orderId" IN [$2,*] AND
+                  "public"."Shipment"."line" IN [$3,*] AND
+                  (("public"."Shipment"."orderId" = $4 AND
+                  "public"."Shipment"."line" = $5) OR
+                  ("public"."Shipment"."orderId" = $6 AND
+                  "public"."Shipment"."line" = $7)))»
+         params [const(String("shipped")), var(0$orderId as Int),
+                 var(0$line as Int), const(BigInt(1)), const(BigInt(10)),
+                 const(BigInt(2)), const(BigInt(20))]

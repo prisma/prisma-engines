@@ -1,0 +1,18 @@
+{
+  "modelName": "Shipment",
+  "action": "updateMany",
+  "query": {
+    "arguments": {
+      "where": {
+        "OR": [
+          { "orderId": 1, "line": 10 },
+          { "orderId": 2, "line": 20 }
+        ]
+      },
+      "data": { "status": "shipped" }
+    },
+    "selection": {
+      "$scalars": true
+    }
+  }
+}
