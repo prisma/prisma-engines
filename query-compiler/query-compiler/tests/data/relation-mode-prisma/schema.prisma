@@ -49,3 +49,11 @@ model Contact {
 
   @@index([supplierCode])
 }
+
+model Shipment {
+  orderId Int
+  line    Int
+  status  String
+
+  @@id([orderId, line])
+}
