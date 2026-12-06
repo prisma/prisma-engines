@@ -1,0 +1,15 @@
+{
+  "modelName": "User",
+  "action": "updateManyAndReturn",
+  "query": {
+    "arguments": {
+      "where": {
+        "email": "user@prisma.io"
+      },
+      "data": {}
+    },
+    "selection": {
+      "$scalars": true
+    }
+  }
+}
