@@ -128,12 +128,18 @@ pub(crate) fn translate_write_query(query: WriteQuery, builder: &dyn QueryBuilde
             let projection = selected_fields.as_ref().map(|f| &f.fields);
 
             if args.is_empty() {
-                let projection = projection.cloned().unwrap_or_else(|| model.primary_identifier());
-                let query = build_query_from_record_filter(builder, &model, record_filter, &projection, None)?;
                 return if selected_fields.is_some() {
+                    let projection = projection.cloned().unwrap_or_else(|| model.primary_identifier());
+                    let query = build_query_from_record_filter(builder, &model, record_filter, &projection, None)?;
                     Ok(Expression::Query(query))
                 } else {
-                    Ok(Expression::Execute(query))
+                    // Without write arguments and without a selection, nothing is written, so
+                    // there is no affected-rows count to report. Returning the matched rows by
+                    // executing the SELECT through `Execute` made the count depend on the
+                    // adapter's notion of affected rows for a read: postgres reports `rowCount`
+                    // (rows returned), while SQLite and MySQL/MariaDB report changed rows (0).
+                    // Emit a plain zero so the count is consistent on every adapter.
+                    Ok(Expression::Value(PrismaValue::Int(0)))
                 };
             }
 
