@@ -103,6 +103,8 @@ impl Filter {
             Self::Scalar(sf) => sf.can_batch(),
             Self::And(filters) => filters.iter().all(|f| f.can_batch()),
             Self::Or(filters) => filters.iter().all(|f| f.can_batch()),
+            Self::Not(_) => false,
+            Self::Relation(rf) => rf.can_batch(),
             _ => true,
         }
     }

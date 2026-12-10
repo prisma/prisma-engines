@@ -25,6 +25,15 @@ impl std::fmt::Debug for RelationFilter {
 }
 
 impl RelationFilter {
+    pub fn can_batch(&self) -> bool {
+        match self.condition {
+            RelationCondition::EveryRelatedRecord | RelationCondition::NoRelatedRecord => false,
+            RelationCondition::AtLeastOneRelatedRecord | RelationCondition::ToOneRelatedRecord => {
+                self.nested_filter.can_batch()
+            }
+        }
+    }
+
     pub fn invert(self, invert: bool) -> Self {
         if invert {
             let is_to_one = !self.field.is_list();
