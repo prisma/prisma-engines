@@ -152,11 +152,11 @@ impl Connection {
         let client = self.0.client();
 
         let mut stmt_offset = 0;
-        // We split the script into statements rather than submitting it all at once.
-        // The reason is that the Postgres simple protocol automatically wraps the script
-        // in a transaction, which is sometimes undesirable (e.g. when the script contains
-        // statements that cannot be run inside a transaction like `CREATE INDEX CONCURRENTLY`).
-        for stmt in split_script_into_statements(script) {
+        // The Postgres simple protocol wraps everything it receives in one query in a transaction,
+        // so a migration is applied all or nothing as long as it goes out in one piece. Only the
+        // statements that cannot run inside a transaction (e.g. `CREATE INDEX CONCURRENTLY`) are
+        // sent on their own, and the statements between them are sent together.
+        for stmt in split_script_into_segments(script) {
             match client.simple_query(stmt).await {
                 Ok(_) => stmt_offset += stmt.len(),
                 Err(err) => {
@@ -235,6 +235,58 @@ impl Connection {
     pub async fn close(self) {
         self.0.close().await
     }
+}
+
+/// Splits a SQL script into the pieces that are sent to Postgres as one query each: every statement
+/// that cannot run inside a transaction on its own, and the runs of other statements between them.
+/// A script without such statements stays in one piece, so it is applied atomically.
+fn split_script_into_segments(script: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut run_start = None;
+    let mut offset = 0;
+
+    for stmt in split_script_into_statements(script) {
+        if cannot_run_in_transaction(stmt) {
+            if let Some(start) = run_start.take() {
+                segments.push(&script[start..offset]);
+            }
+            segments.push(stmt);
+        } else if run_start.is_none() {
+            run_start = Some(offset);
+        }
+        offset += stmt.len();
+    }
+
+    if let Some(start) = run_start {
+        segments.push(&script[start..offset]);
+    }
+
+    segments
+}
+
+/// Whether Postgres refuses to run the statement inside a transaction block.
+fn cannot_run_in_transaction(stmt: &str) -> bool {
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, stmt).tokenize() else {
+        return false;
+    };
+
+    let words: Vec<String> = tokens
+        .iter()
+        .filter_map(|token| match token {
+            Token::Word(word) if word.quote_style.is_none() => Some(word.value.to_ascii_uppercase()),
+            _ => None,
+        })
+        .collect();
+
+    let word = |idx: usize| words.get(idx).map(String::as_str);
+
+    words.iter().any(|w| w == "CONCURRENTLY")
+        || word(0) == Some("VACUUM")
+        || (matches!(word(0), Some("CREATE" | "DROP")) && matches!(word(1), Some("DATABASE" | "TABLESPACE")))
+        || (word(0) == Some("ALTER") && word(1) == Some("SYSTEM"))
 }
 
 /// Splits a SQL script into individual statements using sqlparser.
@@ -485,6 +537,41 @@ fn strip_schema_param_from_url(url: &mut Url) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_script_into_segments_keeps_a_plain_script_in_one_piece() {
+        let script = "CREATE TABLE a (id INT);\nINSERT INTO a VALUES (1);\nSELECT 1/0;";
+        assert_eq!(split_script_into_segments(script), vec![script]);
+    }
+
+    #[test]
+    fn split_script_into_segments_isolates_concurrent_statements() {
+        let script = "CREATE TABLE a (id INT);\nINSERT INTO a VALUES (1);\nCREATE INDEX CONCURRENTLY i ON a(id);\nDROP TABLE b;\nDROP TABLE c;";
+        assert_eq!(
+            split_script_into_segments(script),
+            vec![
+                "CREATE TABLE a (id INT);\nINSERT INTO a VALUES (1);",
+                "\nCREATE INDEX CONCURRENTLY i ON a(id);",
+                "\nDROP TABLE b;\nDROP TABLE c;",
+            ]
+        );
+    }
+
+    #[test]
+    fn split_script_into_segments_covers_the_whole_script() {
+        let script = "VACUUM a;\nCREATE TABLE b (id INT);\nREINDEX INDEX CONCURRENTLY i;\nCREATE TABLE c (id INT)";
+        assert_eq!(split_script_into_segments(script).concat(), script);
+    }
+
+    #[test]
+    fn cannot_run_in_transaction_ignores_strings_and_comments() {
+        assert!(cannot_run_in_transaction("CREATE INDEX CONCURRENTLY i ON a(id);"));
+        assert!(cannot_run_in_transaction("-- note\nvacuum a;"));
+        assert!(cannot_run_in_transaction("ALTER SYSTEM SET work_mem = '64MB';"));
+        assert!(!cannot_run_in_transaction("INSERT INTO a VALUES ('CONCURRENTLY');"));
+        assert!(!cannot_run_in_transaction("-- CONCURRENTLY\nCREATE TABLE a (id INT);"));
+        assert!(!cannot_run_in_transaction("CREATE TABLE \"VACUUM\" (id INT);"));
+    }
 
     #[test]
     fn split_script_into_statements_single_statement() {
