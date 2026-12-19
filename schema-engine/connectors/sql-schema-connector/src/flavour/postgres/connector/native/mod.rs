@@ -165,7 +165,7 @@ impl Connection {
                     {
                         let position = if let Some(&ErrorPosition::Original(position)) = db_error.position() {
                             // Adjust the error position to be relative to the start of the script.
-                            let position = stmt_offset + position as usize;
+                            let position = stmt_offset + char_position_to_byte_position(stmt, position as usize);
                             let mut previous_lines = [""; 5];
                             let mut byte_index = 0;
                             let mut error_position = String::new();
@@ -264,6 +264,16 @@ fn split_script_into_segments(script: &str) -> Vec<&str> {
     segments
 }
 
+/// Postgres reports error positions as 1-based character counts into the query it received; the
+/// error formatter counts bytes. Converts the former into the latter (still 1-based).
+fn char_position_to_byte_position(query: &str, position: usize) -> usize {
+    query
+        .char_indices()
+        .nth(position.saturating_sub(1))
+        .map_or(query.len(), |(idx, _)| idx)
+        + 1
+}
+
 /// Whether Postgres refuses to run the statement inside a transaction block.
 fn cannot_run_in_transaction(stmt: &str) -> bool {
     use sqlparser::dialect::PostgreSqlDialect;
@@ -283,8 +293,23 @@ fn cannot_run_in_transaction(stmt: &str) -> bool {
 
     let word = |idx: usize| words.get(idx).map(String::as_str);
 
-    words.iter().any(|w| w == "CONCURRENTLY")
+    // `CONCURRENTLY` is only a keyword right after the object kind (`CREATE INDEX CONCURRENTLY`,
+    // `REFRESH MATERIALIZED VIEW CONCURRENTLY`, ...) or at the end of `DETACH PARTITION p CONCURRENTLY`;
+    // anywhere else it is an identifier or an alias.
+    let concurrently = words.iter().enumerate().any(|(idx, w)| {
+        w == "CONCURRENTLY"
+            && matches!(word(0), Some("CREATE" | "DROP" | "REINDEX" | "REFRESH" | "ALTER"))
+            && (matches!(
+                idx.checked_sub(1).and_then(word),
+                Some("INDEX" | "VIEW" | "TABLE" | "SCHEMA" | "DATABASE" | "SYSTEM")
+            ) || words.iter().any(|w| w == "DETACH"))
+    });
+
+    concurrently
         || word(0) == Some("VACUUM")
+        // `CALL` can run a procedure that commits, which fails inside the transaction of a grouped query.
+        || word(0) == Some("CALL")
+        || (word(0) == Some("DISCARD") && word(1) == Some("ALL"))
         || (matches!(word(0), Some("CREATE" | "DROP")) && matches!(word(1), Some("DATABASE" | "TABLESPACE")))
         || (word(0) == Some("ALTER") && word(1) == Some("SYSTEM"))
 }
@@ -564,6 +589,14 @@ mod tests {
     }
 
     #[test]
+    fn char_position_to_byte_position_counts_multibyte_characters() {
+        assert_eq!(char_position_to_byte_position("SELECT missing;", 8), 8);
+        // 'é' takes two bytes, so character 4 starts at byte 5 (1-based).
+        assert_eq!(char_position_to_byte_position("ééé x", 4), 7);
+        assert_eq!(char_position_to_byte_position("é", 99), 3);
+    }
+
+    #[test]
     fn cannot_run_in_transaction_ignores_strings_and_comments() {
         assert!(cannot_run_in_transaction("CREATE INDEX CONCURRENTLY i ON a(id);"));
         assert!(cannot_run_in_transaction("-- note\nvacuum a;"));
@@ -571,6 +604,16 @@ mod tests {
         assert!(!cannot_run_in_transaction("INSERT INTO a VALUES ('CONCURRENTLY');"));
         assert!(!cannot_run_in_transaction("-- CONCURRENTLY\nCREATE TABLE a (id INT);"));
         assert!(!cannot_run_in_transaction("CREATE TABLE \"VACUUM\" (id INT);"));
+        assert!(!cannot_run_in_transaction("SELECT 1 AS concurrently;"));
+        assert!(!cannot_run_in_transaction("DISCARD PLANS;"));
+        assert!(cannot_run_in_transaction("DISCARD ALL;"));
+        assert!(cannot_run_in_transaction("CALL p();"));
+        assert!(cannot_run_in_transaction("REFRESH MATERIALIZED VIEW CONCURRENTLY v;"));
+        assert!(cannot_run_in_transaction("DROP INDEX CONCURRENTLY IF EXISTS i;"));
+        assert!(cannot_run_in_transaction("REINDEX (VERBOSE) INDEX CONCURRENTLY i;"));
+        assert!(cannot_run_in_transaction(
+            "ALTER TABLE a DETACH PARTITION p CONCURRENTLY;"
+        ));
     }
 
     #[test]
