@@ -1,4 +1,5 @@
 {
+  "private": true,
   "name": "@prisma-kb/query-compiler-wasm",
   "version": "7.10.0-kb.5",
   "type": "module",

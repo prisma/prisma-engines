@@ -20,15 +20,17 @@ Prisma 7 的数据库 URL 在 `prisma.config.ts` 中配置，PSL datasource 中�
 
 ### 构建与发布概览
 
-KB 发行版包含以下三类产物。原生 Schema Engine 按操作系统分别构建；两个 Wasm 包通过 npm 分发，供配套 CLI 和 Client 使用。
+本仓库对外发布一个 npm 包 `@prisma-kb/engine-bundle`，包含 Schema Wasm 和 Query Compiler Wasm。源码目录和内部模块名保留。原生 Schema Engine 继续按平台构建并上传原有镜像。
 
-| 产物 | 用途 | 构建与分发方式 |
-| --- | --- | --- |
-| 原生 Schema Engine | 内省、迁移等数据库结构操作 | GitHub Actions 自动构建，上传到引擎镜像 |
-| `@prisma-kb/prisma-schema-wasm` | Schema 解析、校验和格式化 | 单独构建 Wasm 包并发布到 npm |
-| `@prisma-kb/query-compiler-wasm` | 编译 Prisma 查询计划 | 单独构建 Wasm 包并发布到 npm |
+| 产物 | 包内入口或分发方式 |
+| --- | --- |
+| Schema 解析、校验和格式化 | `@prisma-kb/engine-bundle/prisma-schema-wasm` |
+| 查询计划编译 | `@prisma-kb/engine-bundle/query-compiler-wasm/<provider>/` |
+| 原生 Schema Engine | 原有 GitHub Actions 构建及引擎镜像 |
 
-原生引擎的版本标识是 **engines 仓库的完整 Git 提交号**，例如镜像中的 `all_commits/<提交号>/`。npm 包使用 **`7.10.0-kb.6` 这样的包版本号**；发布时通过 `@prisma-kb/engines-version` 中的 `prisma.enginesVersion` 将 npm 包关联到对应的原生引擎提交。
+Schema 模块保持 CommonJS，查询编译器保持 ESM。每个 provider 均包含 fast 和 small 两套 JS、类型声明及 Wasm。加载时应使用同一套构建文件。
+
+npm 包在 `prisma.enginesVersion` 中记录源码提交号。框架使用此包时，应同步核对原生引擎修订。旧版两个 Wasm 包的 npm 历史版本继续保留。
 
 ### 自动构建和发布原生引擎
 
@@ -94,44 +96,49 @@ cargo build --release --locked -p schema-engine-cli
 
 #### Wasm 打包
 
-以下为 Bash 命令，需安装 `make`、`jq`，以及与 `Cargo.lock` 中 `wasm-bindgen` 版本匹配的 `wasm-bindgen-cli`。Query Compiler 的 release 构建还需要 Binaryen 的 `wasm-opt` 和 GNU coreutils 的 `numfmt`，确保这些命令在 `PATH` 中可用。
+以下为 Bash 命令，需安装 `make`、`jq`，以及与 `Cargo.lock` 中 `wasm-bindgen` 版本匹配的 `wasm-bindgen-cli`。Query Compiler 的 release 构建还需要 Binaryen 的 `wasm-opt` 和 GNU coreutils 的 `numfmt`，确保这些命令在 `PATH` 中可用。发布脚本会检查 `wasm-opt` 是否支持所需优化参数。Linux x86_64 上如果系统版本过旧，会从 Binaryen 官方下载与 CI 一致的 124 版到 `target/tools` 缓存。可通过 `WASM_OPT=/绝对路径/wasm-opt` 指定已有工具，其他平台需自行安装支持这些参数的版本。
 
-下面以 `7.10.0-kb.6` 为目标版本示例，实际发布时替换为对应 npm 版本号。在需要发布的 engines 提交上执行：
+在仓库根目录运行以下命令，统一版本通过 `ENGINE_BUNDLE_VERSION` 指定，默认使用 `7.10.0-kb.7`。
 
 ```sh
-rustup target add wasm32-unknown-unknown
-KB_WASM_VERSION=7.10.0-kb.6
-
-# Schema 解析、校验和格式化
-PROFILE=release SCHEMA_WASM_VERSION="$KB_WASM_VERSION" make build-schema-wasm
-
-# Query Compiler，包含 fast/small 两种构建及两个 Kingbase provider
-WASM_BUILD_PROFILE=release QE_WASM_VERSION="$KB_WASM_VERSION" make build-qc-wasm
+ENGINE_BUNDLE_VERSION=7.10.0-kb.7 make pack-engine-bundle
+ENGINE_BUNDLE_VERSION=7.10.0-kb.7 make verify-engine-bundle
 ```
 
-| npm 包 | 构建产物目录 |
-| --- | --- |
-| `@prisma-kb/prisma-schema-wasm` | `target/prisma-schema-wasm` |
-| `@prisma-kb/query-compiler-wasm` | `query-compiler/query-compiler-wasm/pkg` |
+打包会重新构建 Schema Wasm、全部七个 provider 的 fast/small Query Compiler，然后检查模型解析和真实查询计划编译。产物位于 `target/engine-bundle/prisma-kb-engine-bundle-<版本>.tgz`。
 
-以上命令只生成待发布的包，不会上传 npm。示例显式使用 `release`；省略配置时，Schema Wasm 默认使用 `PROFILE=dev`，Query Compiler 本地构建默认使用 `WASM_BUILD_PROFILE=dev`。
+默认采用 release 构建。开发验证可设置 `WASM_BUILD_PROFILE=dev`，包内会记录实际构建配置。正式分发使用 release。
 
-`schema-engine/schema-engine-wasm` 是另一个模块，其构建脚本启用 SQLite 和 PostgreSQL；KB 的迁移与内省使用原生 Schema Engine。
+```sh
+# 构建、验证并模拟发布
+ENGINE_BUNDLE_VERSION=7.10.0-kb.7 make publish-engine-bundle-dryrun
+
+# 构建、验证并发布到 latest
+ENGINE_BUNDLE_VERSION=7.10.0-kb.7 NPM_DIST_TAG=latest make publish-engine-bundle
+```
+
+GitHub Actions 的 `Publish Kingbase engine bundle` 工作流手动触发，默认模拟发布，只发布统一包。原来的两个独立 Wasm 发布工作流已移除。
+
+`schema-engine/schema-engine-wasm` 是另一个上游模块，其构建脚本启用 SQLite 和 PostgreSQL。KB 的迁移与内省使用原生 Schema Engine。
 
 ### 配套 npm 包发布顺序
 
-1. 完成原生引擎的自动构建、镜像上传和下载确认，记录引擎提交号。
-2. 在同一源码提交上构建本轮需要更新的 Wasm 包，按目标 npm 版本分别发布。
-3. 在 [prisma-v7 主仓库](https://github.com/lifeng5210/prisma-v7/tree/kingbase) 更新 KB 包版本和 Wasm 依赖，将 `@prisma-kb/engines-version` 的 `prisma.enginesVersion` 设为第 1 步的引擎提交号。
-4. 重新构建并验证 CLI、Client 和适配器，然后按依赖顺序发布本轮需要更新的 npm 包。
+1. 在目标提交构建原生引擎并确认原有镜像可下载。
+2. 构建、验证并发布统一 `@prisma-kb/engine-bundle`。
+3. 框架仓库将构建依赖切换到此版本，Schema 和 Query Compiler 的路径分别使用上述两个子入口，并核对原生引擎与 Wasm 的修订记录。
+4. 构建并回归验证统一 `prisma-kb` 框架包，再发布该包。
 
-原生引擎镜像上线、Wasm 包发布和主仓库 npm 包发布是三个独立步骤；自动原生构建完成后，仍需完成后两步才能交付完整的新版本。
+应用安装统一框架包，Wasm 包是框架构建依赖。
+
+框架中旧的 `@prisma-kb/prisma-schema-wasm/src/...` 路径迁移到 `@prisma-kb/engine-bundle/prisma-schema-wasm/src/...`，旧的 `@prisma-kb/query-compiler-wasm/<provider>/...` 路径迁移到 `@prisma-kb/engine-bundle/query-compiler-wasm/<provider>/...`。这是同一个 npm 包的两个子入口。
+
+框架已将 Wasm 构建依赖和加载路径切换为统一包。发布顺序为先发布统一引擎包，再在框架仓库执行 `pnpm install --no-frozen-lockfile` 更新 npm 锁定信息并发布框架包。
 
 ### 兼容性与分发
 
 全文检索接受金仓原生 `tsquery` 表达式，不转换 MySQL Boolean Mode 输入。MySQL 兼容模式使用 `simple` 配置并支持 Prisma 管理的 `@@fulltext` 索引；Oracle 兼容模式使用数据库默认配置，不提供 `@@fulltext`。类型转换、聚合和溢出行为遵循数据库原生规则。
 
-KB 发行版的原生引擎由主仓库的 `@prisma-kb/engines` 按 `@prisma-kb/engines-version` 指定的修订下载，默认镜像为 <https://lifeng5210.github.io/prisma-engines-binaries>。Schema 工具和 Query Compiler 通过各自的 KB Wasm 包分发。
+KB 发行版的原生引擎由主仓库的 `@prisma-kb/engines` 按 `@prisma-kb/engines-version` 指定的修订下载，默认镜像为 <https://lifeng5210.github.io/prisma-engines-binaries>。Schema 工具和 Query Compiler 通过统一的 `@prisma-kb/engine-bundle` 分发。
 
 下方保留上游 Prisma Engines 文档；KB 分支的 provider、包名、构建和使用方式以本节为准。
 

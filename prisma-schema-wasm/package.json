@@ -1,4 +1,5 @@
 {
+  "private": true,
   "name": "@prisma-kb/prisma-schema-wasm",
   "version": "7.10.0-kb.5",
   "description": "Wasm schema parser, validator, and formatter for Prisma Kingbase support",
