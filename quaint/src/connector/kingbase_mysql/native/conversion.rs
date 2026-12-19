@@ -12,7 +12,7 @@ use super::column_type::*;
 use bigdecimal::{BigDecimal, FromPrimitive, ToPrimitive, num_bigint::BigInt};
 use bit_vec::BitVec;
 use bytes::BytesMut;
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 
 pub(crate) use decimal::DecimalWrapper;
 use kingbase_postgres_types::kingbase::{MySqlBit, MySqlBitError, MySqlDate, MySqlJsonPath, MySqlTime};
@@ -211,7 +211,11 @@ impl GetRow for KingbaseRow {
 
                         ValueType::Int32(v.read(val.map(i32::from)))
                     }
-                    KingbaseColumnTypeInt32::INT4 | KingbaseColumnTypeInt32::MYSQL_INT1 => {
+                    KingbaseColumnTypeInt32::INT4
+                    | KingbaseColumnTypeInt32::MYSQL_INT1
+                    | KingbaseColumnTypeInt32::MYSQL_UNSIGNED_TINYINT
+                    | KingbaseColumnTypeInt32::MYSQL_UNSIGNED_SMALLINT
+                    | KingbaseColumnTypeInt32::MYSQL_UNSIGNED_MEDIUMINT => {
                         let val: Option<i32> = row.try_get(i)?;
 
                         ValueType::Int32(v.read(val))
@@ -466,33 +470,37 @@ impl ToSql for Value<'_> {
                 }
                 _ => None,
             },
-            (ValueType::Int32(integer), &KingbaseType::MYSQL_TINYINT) => match integer {
-                Some(i) => {
-                    let integer = i8::try_from(*i).map_err(|_| {
-                        let kind = ErrorKind::conversion(format!(
-                            "Unable to fit integer value '{i}' into a TINYINT (8-bit signed integer)."
-                        ));
-
-                        Error::builder(kind).build()
-                    })?;
-
-                    Some(integer.to_sql(ty, out))
-                }
-                _ => None,
-            },
-            // Kingbase may infer a MySQL `tinyint(1)` parameter as BOOL. Encode
-            // the integer value using BOOL's one-byte wire representation in
-            // that case instead of sending an i32 payload.
-            (ValueType::Int32(integer), &KingbaseType::BOOL) => integer.map(|integer| (integer != 0).to_sql(ty, out)),
-            (ValueType::Int32(integer), &KingbaseType::MYSQL_SYS_BIT) => integer.map(|integer| match integer {
-                0 => MySqlBit::from_bool(false).to_sql(ty, out),
-                1 => MySqlBit::from_bool(true).to_sql(ty, out),
-                _ => Err(Error::builder(ErrorKind::conversion(format!(
-                    "Unable to fit integer value '{integer}' into a BIT(1)."
-                )))
-                .build()
-                .into()),
-            }),
+            (
+                ValueType::Int32(_) | ValueType::Int64(_),
+                &KingbaseType::MYSQL_TINYINT | &KingbaseType::BOOL | &KingbaseType::MYSQL_SYS_BIT,
+            ) => {
+                let integer = match &self.typed {
+                    ValueType::Int32(value) => value.map(i64::from),
+                    ValueType::Int64(value) => *value,
+                    _ => unreachable!(),
+                };
+                integer.map(|integer| match *ty {
+                    KingbaseType::MYSQL_TINYINT => {
+                        let value = i8::try_from(integer).map_err(|_| {
+                            Error::builder(ErrorKind::conversion(format!(
+                                "Unable to fit integer value '{integer}' into a TINYINT (8-bit signed integer)."
+                            )))
+                            .build()
+                        })?;
+                        value.to_sql(ty, out)
+                    }
+                    KingbaseType::BOOL => (integer != 0).to_sql(ty, out),
+                    KingbaseType::MYSQL_SYS_BIT => match integer {
+                        0 | 1 => MySqlBit::from_bool(integer == 1).to_sql(ty, out),
+                        _ => Err(Error::builder(ErrorKind::conversion(format!(
+                            "Unable to fit integer value '{integer}' into a BIT(1)."
+                        )))
+                        .build()
+                        .into()),
+                    },
+                    _ => unreachable!(),
+                })
+            }
             (ValueType::Int32(integer), &KingbaseType::INT4) => integer.map(|integer| integer.to_sql(ty, out)),
             (ValueType::Int32(integer), &KingbaseType::INT8) => integer.map(|integer| (integer as i64).to_sql(ty, out)),
             (ValueType::Int64(integer), &KingbaseType::INT2) => match integer {
@@ -509,7 +517,18 @@ impl ToSql for Value<'_> {
                 }
                 _ => None,
             },
-            (ValueType::Int64(integer), &KingbaseType::INT4) => match integer {
+            (
+                ValueType::Int64(integer),
+                &KingbaseType::INT4
+                | &KingbaseType::MYSQL_INT1
+                | &KingbaseType::MYSQL_INT3
+                | &KingbaseType::MYSQL_MEDIUMINT
+                | &KingbaseType::MYSQL_MIDDLEINT
+                | &KingbaseType::MYSQL_YEAR
+                | &KingbaseType::MYSQL_UNSIGNED_TINYINT
+                | &KingbaseType::MYSQL_UNSIGNED_SMALLINT
+                | &KingbaseType::MYSQL_UNSIGNED_MEDIUMINT,
+            ) => match integer {
                 Some(i) => {
                     let integer = i32::try_from(*i).map_err(|_| {
                         let kind = ErrorKind::conversion(format!(
@@ -589,17 +608,21 @@ impl ToSql for Value<'_> {
                 float.map(|float| f64::from(float).to_string().to_sql(ty, out))
             }
             (ValueType::Float(float), &KingbaseType::FLOAT8) => float.map(|float| (float as f64).to_sql(ty, out)),
-            (ValueType::Float(float), &KingbaseType::NUMERIC) => float
-                .map(|float| BigDecimal::from_f32(float).unwrap())
-                .map(DecimalWrapper)
-                .map(|dw| dw.to_sql(ty, out)),
+            (ValueType::Float(float), &KingbaseType::NUMERIC) => float.map(|float| {
+                let decimal = BigDecimal::from_f32(float).ok_or_else(|| {
+                    Error::builder(ErrorKind::conversion("Cannot encode a non-finite Float as Decimal")).build()
+                })?;
+                DecimalWrapper(decimal).to_sql(ty, out)
+            }),
             (ValueType::Float(float), _) => float.map(|float| float.to_sql(ty, out)),
             (ValueType::Double(double), &KingbaseType::TEXT) => double.map(|double| double.to_string().to_sql(ty, out)),
             (ValueType::Double(double), &KingbaseType::FLOAT4) => double.map(|double| (double as f32).to_sql(ty, out)),
-            (ValueType::Double(double), &KingbaseType::NUMERIC) => double
-                .map(|double| BigDecimal::from_f64(double).unwrap())
-                .map(DecimalWrapper)
-                .map(|dw| dw.to_sql(ty, out)),
+            (ValueType::Double(double), &KingbaseType::NUMERIC) => double.map(|double| {
+                let decimal = BigDecimal::from_f64(double).ok_or_else(|| {
+                    Error::builder(ErrorKind::conversion("Cannot encode a non-finite Double as Decimal")).build()
+                })?;
+                DecimalWrapper(decimal).to_sql(ty, out)
+            }),
             (ValueType::Double(double), _) => double.map(|double| double.to_sql(ty, out)),
             // MySQL-mode prepared statements can describe SUM(?) as a TEXT
             // parameter. Encode the decimal text instead of a NUMERIC payload.
@@ -772,13 +795,14 @@ fn mysql_date_to_naive(date: MySqlDate) -> crate::Result<NaiveDate> {
 }
 
 fn mysql_time_from_naive(time: NaiveTime) -> Result<MySqlTime, Box<dyn StdError + Send + Sync>> {
-    Ok(MySqlTime::from_parts(
-        false,
-        time.hour(),
-        time.minute() as u8,
-        time.second() as u8,
-        time.nanosecond() / 1_000,
-    )?)
+    // Chrono represents a leap second with nanoseconds >= 1_000_000_000.
+    // Normalize to a duration just like its PostgreSQL TIME codec, rather than
+    // treating that valid representation as an invalid microsecond component.
+    let micros = time
+        .signed_duration_since(NaiveTime::MIN)
+        .num_microseconds()
+        .ok_or_else(|| Error::builder(ErrorKind::conversion("TIME duration is outside the supported range")).build())?;
+    Ok(MySqlTime::new(micros)?)
 }
 
 fn mysql_time_to_naive(time: MySqlTime) -> crate::Result<NaiveTime> {
@@ -883,6 +907,144 @@ fn bits_to_string(bits: &BitVec) -> crate::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_finite_floats_return_conversion_errors_for_numeric() {
+        for value in [
+            Value::float(f32::NAN),
+            Value::float(f32::INFINITY),
+            Value::float(f32::NEG_INFINITY),
+            Value::double(f64::NAN),
+            Value::double(f64::INFINITY),
+            Value::double(f64::NEG_INFINITY),
+        ] {
+            let mut buffer = BytesMut::new();
+            let error = value
+                .to_sql_checked(&KingbaseType::NUMERIC, &mut buffer)
+                .err()
+                .expect("non-finite numeric must fail");
+            assert!(matches!(
+                error.downcast_ref::<Error>().unwrap().kind(),
+                ErrorKind::ConversionError(_)
+            ));
+            assert!(buffer.is_empty());
+        }
+        for value in [
+            Value::float(1.25),
+            Value::double(-1.25),
+            Value::null_float(),
+            Value::null_double(),
+        ] {
+            let mut buffer = BytesMut::new();
+            value.to_sql_checked(&KingbaseType::NUMERIC, &mut buffer).unwrap();
+        }
+    }
+
+    #[test]
+    fn int64_domain_parameters_use_int4_width_and_range_checks() {
+        // Each domain has its own range despite sharing the four-byte INT4 encoding.
+        for (ty, min, max) in [
+            (KingbaseType::MYSQL_INT1, -128, 127),
+            (KingbaseType::MYSQL_INT3, -8_388_608, 8_388_607),
+            (KingbaseType::MYSQL_MEDIUMINT, -8_388_608, 8_388_607),
+            (KingbaseType::MYSQL_MIDDLEINT, -8_388_608, 8_388_607),
+            (KingbaseType::MYSQL_YEAR, 1901, 2155),
+            (KingbaseType::MYSQL_UNSIGNED_TINYINT, 0, 255),
+            (KingbaseType::MYSQL_UNSIGNED_SMALLINT, 0, 65_535),
+            (KingbaseType::MYSQL_UNSIGNED_MEDIUMINT, 0, 16_777_215),
+        ] {
+            // The driver also encodes YEAR 0, even when the server rejects it on insert.
+            for value in [min, max, 0] {
+                let mut buffer = BytesMut::new();
+                Value::int64(value).to_sql_checked(&ty, &mut buffer).unwrap();
+                assert_eq!(buffer.as_ref(), &(value as i32).to_be_bytes(), "{ty}");
+            }
+            for value in [min - 1, max + 1, i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1] {
+                let mut buffer = BytesMut::new();
+                assert!(
+                    Value::int64(value).to_sql_checked(&ty, &mut buffer).is_err(),
+                    "{ty}: {value}"
+                );
+                assert!(buffer.is_empty());
+            }
+            assert!(matches!(
+                Value::null_int64().to_sql_checked(&ty, &mut BytesMut::new()).unwrap(),
+                IsNull::Yes
+            ));
+        }
+        for ty in [
+            KingbaseType::MYSQL_UNSIGNED_TINYINT,
+            KingbaseType::MYSQL_UNSIGNED_SMALLINT,
+            KingbaseType::MYSQL_UNSIGNED_MEDIUMINT,
+        ] {
+            assert_eq!(
+                crate::connector::ColumnType::from(&ty),
+                crate::connector::ColumnType::Int32
+            );
+        }
+    }
+
+    #[test]
+    fn leap_seconds_encode_as_mysql_time_durations() {
+        let time = NaiveTime::from_hms_nano_opt(23, 59, 59, 1_500_000_000).unwrap();
+        let duration = mysql_time_from_naive(time).unwrap();
+        assert_eq!(duration.micros(), 86_400_500_000);
+        let mut buffer = BytesMut::new();
+        Value::time(time)
+            .to_sql_checked(&KingbaseType::MYSQL_SYS_TIME, &mut buffer)
+            .unwrap();
+        assert_eq!(
+            MySqlTime::from_sql(&KingbaseType::MYSQL_SYS_TIME, &buffer).unwrap(),
+            duration
+        );
+    }
+
+    #[test]
+    fn int64_small_integer_parameters_match_int32_payloads() {
+        for ty in [
+            KingbaseType::MYSQL_TINYINT,
+            KingbaseType::BOOL,
+            KingbaseType::MYSQL_SYS_BIT,
+        ] {
+            for integer in [0, 1] {
+                let mut small = BytesMut::new();
+                let mut large = BytesMut::new();
+                Value::int32(integer).to_sql_checked(&ty, &mut small).unwrap();
+                Value::int64(i64::from(integer))
+                    .to_sql_checked(&ty, &mut large)
+                    .unwrap();
+                assert_eq!(small, large, "{ty} / {integer}");
+                assert_eq!(large.len(), if ty == KingbaseType::MYSQL_SYS_BIT { 9 } else { 1 });
+            }
+            let mut buffer = BytesMut::new();
+            assert!(matches!(
+                Value::null_int64().to_sql_checked(&ty, &mut buffer).unwrap(),
+                IsNull::Yes
+            ));
+            assert!(buffer.is_empty());
+        }
+        for integer in [-128_i64, 127] {
+            let mut buffer = BytesMut::new();
+            Value::int64(integer)
+                .to_sql_checked(&KingbaseType::MYSQL_TINYINT, &mut buffer)
+                .unwrap();
+            assert_eq!(
+                i8::from_sql(&KingbaseType::MYSQL_TINYINT, &buffer).unwrap(),
+                integer as i8
+            );
+        }
+        for (integer, ty) in [
+            (-129_i64, KingbaseType::MYSQL_TINYINT),
+            (128, KingbaseType::MYSQL_TINYINT),
+            (i64::MAX, KingbaseType::MYSQL_TINYINT),
+            (-1, KingbaseType::MYSQL_SYS_BIT),
+            (2, KingbaseType::MYSQL_SYS_BIT),
+        ] {
+            let mut buffer = BytesMut::new();
+            assert!(Value::int64(integer).to_sql_checked(&ty, &mut buffer).is_err());
+            assert!(buffer.is_empty());
+        }
+    }
 
     #[test]
     fn mysql_tinyint_parameters_preserve_values_and_null() {

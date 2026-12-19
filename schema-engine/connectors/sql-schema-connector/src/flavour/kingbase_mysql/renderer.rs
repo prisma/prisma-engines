@@ -71,6 +71,7 @@ impl SqlRenderer for KingbaseMysqlRenderer {
         let AlterTable { table_ids, changes } = alter_table;
         let tables = schemas.walk(*table_ids);
         let mut lines = Vec::new();
+        let mut after = Vec::new();
 
         for change in changes {
             match change {
@@ -159,6 +160,16 @@ impl SqlRenderer for KingbaseMysqlRenderer {
                             )
                         {
                             lines.extend(render_alter_column_with_using(changes, new_default.as_ref(), columns));
+                            if changes.autoincrement_changed() {
+                                // KES rejects TYPE + MODIFY on the same column
+                                // in one ALTER. Apply the complete attributes
+                                // after conversion to add/remove AUTO_INCREMENT.
+                                after.push(format!(
+                                    "ALTER TABLE {} {}",
+                                    self.quote(tables.previous.name()),
+                                    render_modify_column(new_default.as_ref(), columns.next)
+                                ));
+                            }
                         } else {
                             lines.push(render_modify_column(new_default.as_ref(), columns.next));
                         }
@@ -175,11 +186,13 @@ impl SqlRenderer for KingbaseMysqlRenderer {
         if lines.is_empty() {
             Vec::new()
         } else {
-            vec![format!(
+            let mut statements = vec![format!(
                 "ALTER TABLE {} {}",
                 self.quote(tables.previous.name()),
                 lines.join(",\n    ")
-            )]
+            )];
+            statements.extend(after);
+            statements
         }
     }
 
@@ -408,13 +421,7 @@ fn render_fulltext_index(index: IndexWalker<'_>) -> String {
 fn render_column(col: TableColumnWalker<'_>) -> ddl::Column<'_> {
     let default = col
         .default()
-        .filter(|default| {
-            !matches!(
-                default.kind(),
-                DefaultKind::Sequence(_) | DefaultKind::DbGenerated(None)
-            ) && !matches!(col.column_type_family(), ColumnTypeFamily::Json)
-                && !matches!(col.column_type_family(), ColumnTypeFamily::Binary if !default.is_db_generated())
-        })
+        .filter(|default| default_can_be_rendered(col, default.inner()))
         .map(|default| render_default(col, default.inner()));
 
     ddl::Column {
@@ -425,6 +432,14 @@ fn render_column(col: TableColumnWalker<'_>) -> ddl::Column<'_> {
         auto_increment: col.is_autoincrement(),
         ..Default::default()
     }
+}
+
+fn default_can_be_rendered(column: TableColumnWalker<'_>, default: &DefaultValue) -> bool {
+    !matches!(
+        default.kind(),
+        DefaultKind::Sequence(_) | DefaultKind::DbGenerated(None)
+    ) && !column.column_type_family().is_json()
+        && !matches!(column.column_type_family(), ColumnTypeFamily::Binary if !matches!(default.kind(), DefaultKind::DbGenerated(Some(_))))
 }
 
 fn render_primary_key_column(column: sql::walkers::IndexColumnWalker<'_>) -> IndexColumn<'_> {
@@ -516,7 +531,7 @@ fn render_modify_column(new_default: Option<&DefaultValue>, next_column: TableCo
         .unwrap_or_else(|| render_column_type(next_column));
 
     let default = new_default
-        .filter(|default| !default.is_empty_dbgenerated())
+        .filter(|default| default_can_be_rendered(next_column, default))
         .map(|default| render_default(next_column, default))
         .filter(|expression| !expression.is_empty())
         .map(|expression| format!(" DEFAULT {expression}"))
@@ -564,26 +579,22 @@ fn render_alter_column_with_using(
     let column_name = Quoted::KingbaseMysqlIdentifier(columns.previous.name());
     let target_type = render_column_type(columns.next);
     let using = render_using_expression(columns).expect("explicit cast support must have a USING expression");
-    let numeric_to_json = columns.next.column_type_family().is_json()
-        && columns
-            .previous
-            .column_native_type::<KingbaseMySqlType>()
-            .is_some_and(is_numeric);
     let mut clauses = Vec::new();
-    if numeric_to_json && columns.previous.default().is_some() {
-        // JSON defaults are ignored by schema diffing and column rendering.
-        // ALTER TYPE would otherwise try to cast the old numeric default.
+    let had_default = columns.previous.default().is_some();
+    if had_default {
+        // Defaults do not participate in USING. Remove them before conversion
+        // and reinstall only defaults supported by the destination type.
         clauses.push(format!("ALTER COLUMN {column_name} DROP DEFAULT"));
     }
     clauses.push(format!("ALTER COLUMN {column_name} TYPE {target_type} USING ({using})"));
 
-    if changes.default_changed() && !numeric_to_json {
+    if changes.default_changed() || had_default {
         match new_default {
-            Some(default) if !default.is_empty_dbgenerated() => clauses.push(format!(
+            Some(default) if default_can_be_rendered(columns.next, default) => clauses.push(format!(
                 "ALTER COLUMN {column_name} SET DEFAULT {default}",
                 default = render_default(columns.next, default),
             )),
-            _ => clauses.push(format!("ALTER COLUMN {column_name} DROP DEFAULT")),
+            _ => (),
         }
     }
 
@@ -669,6 +680,33 @@ fn render_default<'a>(column: TableColumnWalker<'a>, default: &'a DefaultValue) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_literal_defaults_do_not_reappear_in_diffs() {
+        use psl::parser_database::NoExtensionTypes;
+        use schema_connector::SchemaDialect;
+
+        let dialect = crate::SqlSchemaDialect::kingbase_mysql();
+        let calculate = |default: &str| {
+            let schema = format!(
+                "datasource db {{\n provider = \"kingbase-mysql\"\n}}\nmodel Asset {{\n id Int @id\n data Bytes? {default}\n}}"
+            );
+            dialect
+                .schema_from_datamodel(
+                    vec![("schema.prisma".into(), schema.into())],
+                    Some("public"),
+                    &NoExtensionTypes,
+                )
+                .unwrap()
+        };
+        let diff = |default: &str| {
+            let migration = dialect.diff(calculate(""), calculate(default), &Default::default());
+            dialect.render_script(&migration, &Default::default()).unwrap()
+        };
+        assert_eq!(diff(r#"@default("aGVsbG8=")"#), "-- This is an empty migration.");
+        let generated = diff(r#"@default(dbgenerated("decode('ff', 'hex')"))"#);
+        assert!(generated.contains("DEFAULT decode('ff', 'hex')"), "{generated}");
+    }
 
     #[test]
     fn prefix_indexes_keep_creation_and_constraint_ownership_aligned() {

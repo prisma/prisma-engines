@@ -2341,8 +2341,8 @@ dependencies = [
 
 [[package]]
 name = "kingbase-native-tls"
-version = "0.5.3"
-source = "git+https://github.com/lifeng5210/rust-kingbase-prisma?rev=7b232dbd331d68d0706776ca634af21fe3861449#7b232dbd331d68d0706776ca634af21fe3861449"
+version = "0.1.0"
+source = "git+https://github.com/eunseok328/rust-kingbase?rev=df39f017a870045b27114cd0461cef1f977ea35a#df39f017a870045b27114cd0461cef1f977ea35a"
 dependencies = [
  "native-tls",
  "tokio",
@@ -2352,8 +2352,8 @@ dependencies = [
 
 [[package]]
 name = "kingbase-protocol"
-version = "0.6.12"
-source = "git+https://github.com/lifeng5210/rust-kingbase-prisma?rev=7b232dbd331d68d0706776ca634af21fe3861449#7b232dbd331d68d0706776ca634af21fe3861449"
+version = "0.1.0"
+source = "git+https://github.com/eunseok328/rust-kingbase?rev=df39f017a870045b27114cd0461cef1f977ea35a#df39f017a870045b27114cd0461cef1f977ea35a"
 dependencies = [
  "base64 0.22.1",
  "byteorder",
@@ -2369,8 +2369,8 @@ dependencies = [
 
 [[package]]
 name = "kingbase-types"
-version = "0.2.14"
-source = "git+https://github.com/lifeng5210/rust-kingbase-prisma?rev=7b232dbd331d68d0706776ca634af21fe3861449#7b232dbd331d68d0706776ca634af21fe3861449"
+version = "0.1.0"
+source = "git+https://github.com/eunseok328/rust-kingbase?rev=df39f017a870045b27114cd0461cef1f977ea35a#df39f017a870045b27114cd0461cef1f977ea35a"
 dependencies = [
  "bigdecimal 0.4.10",
  "bit-vec",
@@ -5716,8 +5716,8 @@ dependencies = [
 
 [[package]]
 name = "tokio-kingbase"
-version = "0.7.18"
-source = "git+https://github.com/lifeng5210/rust-kingbase-prisma?rev=7b232dbd331d68d0706776ca634af21fe3861449#7b232dbd331d68d0706776ca634af21fe3861449"
+version = "0.1.0"
+source = "git+https://github.com/eunseok328/rust-kingbase?rev=df39f017a870045b27114cd0461cef1f977ea35a#df39f017a870045b27114cd0461cef1f977ea35a"
 dependencies = [
  "async-trait",
  "byteorder",

@@ -98,9 +98,9 @@ petgraph = "0.8"
 pin-project = "1"
 postgres-native-tls = { git = "https://github.com/prisma/rust-postgres", branch = "pgbouncer-mode" }
 postgres-types = { git = "https://github.com/prisma/rust-postgres", branch = "pgbouncer-mode" }
-kingbase-postgres-native-tls = { package = "kingbase-native-tls", git = "https://github.com/lifeng5210/rust-kingbase-prisma", rev = "7b232dbd331d68d0706776ca634af21fe3861449" }
-kingbase-postgres-types = { package = "kingbase-types", git = "https://github.com/lifeng5210/rust-kingbase-prisma", rev = "7b232dbd331d68d0706776ca634af21fe3861449" }
-kingbase-tokio-postgres = { package = "tokio-kingbase", git = "https://github.com/lifeng5210/rust-kingbase-prisma", rev = "7b232dbd331d68d0706776ca634af21fe3861449" }
+kingbase-postgres-native-tls = { package = "kingbase-native-tls", git = "https://github.com/eunseok328/rust-kingbase", rev = "df39f017a870045b27114cd0461cef1f977ea35a" }
+kingbase-postgres-types = { package = "kingbase-types", git = "https://github.com/eunseok328/rust-kingbase", rev = "df39f017a870045b27114cd0461cef1f977ea35a" }
+kingbase-tokio-postgres = { package = "tokio-kingbase", git = "https://github.com/eunseok328/rust-kingbase", rev = "df39f017a870045b27114cd0461cef1f977ea35a" }
 pretty = "0.12"
 rustc-hash = "2"
 rand = "0.8"

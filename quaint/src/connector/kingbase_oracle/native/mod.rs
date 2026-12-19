@@ -80,6 +80,7 @@ impl KingbaseOracleUrl {
         if let Some(password) = self.url.password() {
             config.password(percent_decode(password.as_bytes()).collect::<Vec<_>>());
         }
+        let mut ports = Vec::new();
         if let Some(host) = self.url.host_str().filter(|host| !host.is_empty()) {
             let hosts = host.split(',').collect::<Vec<_>>();
             for (index, host) in hosts.iter().enumerate() {
@@ -108,11 +109,15 @@ impl KingbaseOracleUrl {
                     }
                 }
                 // Preserve the driver's ordering for comma-separated authority hosts.
-                config.port(if index + 1 == hosts.len() { self.port() } else { 5432 });
+                ports.push(if index + 1 == hosts.len() {
+                    self.port()
+                } else {
+                    super::DEFAULT_KINGBASE_ORACLE_PORT
+                });
             }
         }
         if let Some(database) = self.dbname() {
-            config.dbname(decode(database)?);
+            config.dbname(database);
         }
 
         let params = &self.query_params;
@@ -121,9 +126,6 @@ impl KingbaseOracleUrl {
         }
         if let Some(password) = &params.password.0 {
             config.password(password);
-        }
-        if let Some(database) = &params.dbname {
-            config.dbname(database);
         }
         if let Some(options) = &params.options {
             config.options(options);
@@ -142,8 +144,21 @@ impl KingbaseOracleUrl {
         for address in &params.hostaddrs {
             config.hostaddr(*address);
         }
-        for port in &params.ports {
-            config.port(*port);
+        let host_count = config.get_hosts().len().max(config.get_hostaddrs().len());
+        if params.ports.is_empty() {
+            ports.resize(host_count, self.port());
+        } else if params.ports.len() == 1 {
+            ports = vec![params.ports[0]; host_count];
+        } else if params.ports.len() == host_count {
+            ports.clone_from(&params.ports);
+        } else {
+            return Err(Error::builder(ErrorKind::DatabaseUrlIsInvalid(
+                "number of ports must match number of hosts".into(),
+            ))
+            .build());
+        }
+        for port in ports {
+            config.port(port);
         }
         if let Some(timeout) = params.driver_connect_timeout {
             config.connect_timeout(timeout);
@@ -198,7 +213,9 @@ impl KingbaseOracleUrl {
         }
         config.pgbouncer_mode(self.pg_bouncer());
         let schema = self.schema().unwrap_or(super::DEFAULT_KINGBASE_ORACLE_SCHEMA);
-        config.search_path(format!("\"{}\"", schema.replace('"', "\"\"")));
+        if !self.pg_bouncer() {
+            config.search_path(format!("\"{}\"", schema.replace('"', "\"\"")));
+        }
         Ok(config)
     }
 }
@@ -215,6 +232,13 @@ impl KingbaseOracle {
                 .map_err(convert_driver_error)?,
             None => connect.await.map_err(convert_driver_error)?,
         };
+
+        if client.compatible_mode() != kingbase_tokio_postgres::CompatibleMode::Oracle {
+            return Err(Error::builder(ErrorKind::QueryInvalidInput(format!(
+                "Kingbase Oracle requires Oracle compatibility mode, but the driver detected {:?}. Check database_mode and permission to read pg_settings.",
+                client.compatible_mode()
+            ))).build());
+        }
 
         let handle = tokio::spawn(
             connection
@@ -234,6 +258,12 @@ impl KingbaseOracle {
             is_healthy: AtomicBool::new(true),
         };
 
+        if url.pg_bouncer() {
+            let schema = url.schema().unwrap_or(super::DEFAULT_KINGBASE_ORACLE_SCHEMA);
+            connection
+                .raw_cmd(&format!("SET search_path TO \"{}\"", schema.replace('"', "\"\"")))
+                .await?;
+        }
         Ok(connection)
     }
 

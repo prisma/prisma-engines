@@ -46,6 +46,11 @@ macro_rules! create_pg_mapping {
         impl KingbaseColumnType {
             #[deny(unreachable_patterns)]
             pub(crate) fn from_pg_type(typ: &Type) -> Self {
+                // kdb_raw assigns its OID at installation time. Its binary
+                // representation and decoder are the same as BYTEA.
+                if typ.schema() == "sys" && typ.name() == "raw" && matches!(typ.kind(), Kind::Simple) {
+                    return Self::Bytes(KingbaseColumnTypeBytes::BYTEA, KingbaseColumnValidatorBytes);
+                }
                 match typ {
                     $(
                         $(
@@ -87,7 +92,7 @@ create_pg_mapping! {
     Double(Option<f64>) => [FLOAT8],
     Numeric(Option<bigdecimal::BigDecimal>) => [NUMERIC],
     Text(Option<Cow<'a, str>>) => [TEXT, VARCHAR, BPCHAR, NAME, UNKNOWN, ORACLE_ROWID, ORACLE_UROWID, ORACLE_CLOB, ORACLE_NCLOB, ORACLE_BPCHARBYTE, ORACLE_VARCHARBYTE, ORACLE_BFILE],
-    Bytes(Option<Cow<'a, [u8]>>) => [BYTEA, ORACLE_BLOB],
+    Bytes(Option<Cow<'a, [u8]>>) => [BYTEA, ORACLE_BLOB, ORACLE_VARBINARY],
     Json(Option<serde_json::Value>) => [JSON, JSONB],
     Xml(Option<Cow<'a, str>>) => [XML],
     Uuid(Option<uuid::Uuid>) => [UUID],

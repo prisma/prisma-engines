@@ -208,8 +208,31 @@ fn fulltext_conversion_error(message: impl Into<String>) -> Error {
 }
 
 fn fulltext_document(columns: &str) -> String {
-    columns
-        .split(',')
+    // Commas inside quoted identifiers or nested expressions are not column
+    // separators. Use the same SQL scanner as MATCH/AGAINST rewriting.
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    let mut depth = 0;
+    while index < columns.len() {
+        if let Some(end) = non_code_end(columns, index) {
+            index = end;
+            continue;
+        }
+        match columns.as_bytes()[index] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(&columns[start..index]);
+                start = index + 1;
+            }
+            _ => (),
+        }
+        index += 1;
+    }
+    parts.push(&columns[start..]);
+    parts
+        .into_iter()
         .map(|column| format!("COALESCE({}, '')", column.trim()))
         .reduce(|document, column| format!("textcat({document}, textcat(' ', {column}))"))
         .expect("a MySQL MATCH expression must contain at least one column")
@@ -496,6 +519,23 @@ mod tests {
         json_extract, json_unquote, native_uuid, text_search, text_search_relevance,
     };
     use crate::visitor::{Mysql, Visitor};
+
+    #[test]
+    fn fulltext_columns_preserve_quoted_commas_and_nested_expressions() {
+        for (input, expected) in [
+            ("`title,main`", "COALESCE(`title,main`, '')"),
+            (
+                "`a,b`, `c``d,e`",
+                "textcat(COALESCE(`a,b`, ''), textcat(' ', COALESCE(`c``d,e`, '')))",
+            ),
+            (
+                "COALESCE(`a,b`, ''), `c`",
+                "textcat(COALESCE(COALESCE(`a,b`, ''), ''), textcat(' ', COALESCE(`c`, '')))",
+            ),
+        ] {
+            assert_eq!(super::fulltext_document(input), expected);
+        }
+    }
 
     #[test]
     fn raw_json_literals_use_cast_and_preserve_quotes() {

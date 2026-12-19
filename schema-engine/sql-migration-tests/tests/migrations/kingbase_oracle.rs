@@ -2,6 +2,57 @@ use schema_core::schema_connector::Namespaces;
 use sql_migration_tests::test_api::*;
 use sql_schema_describer::{ColumnTypeFamily, ForeignKeyAction};
 
+#[test_connector(tags(KingbaseOracle))]
+fn oracle_enum_replacement_preserves_external_table_dependencies(mut api: TestApi) {
+    use psl::parser_database::NoExtensionTypes;
+    use schema_core::schema_connector::{SchemaConnector, SchemaFilter};
+    let initial = "enum Status {\n A\n B\n}\nmodel Managed {\n id Int @id\n state Status @unique\n}";
+    api.schema_push_w_datasource(initial).send().assert_green();
+    api.raw_cmd(
+        r#"INSERT INTO "Managed" VALUES(1,'A');
+        CREATE TABLE ext_audit(id INT PRIMARY KEY, state "Status" DEFAULT 'A',
+            CONSTRAINT audit_state_fk FOREIGN KEY(state) REFERENCES "Managed"(state));
+        INSERT INTO ext_audit(id) VALUES(7);"#,
+    );
+    let dialect = api.connector.schema_dialect();
+    let namespace = api.schema_name();
+    let filter = SchemaFilter {
+        external_tables: vec![format!("{namespace}.ext_audit")],
+        external_enums: vec![],
+    };
+    for external in ["", "model ext_audit {\n id Int @id\n state Status?\n}"] {
+        let next = api.datamodel_with_provider(&format!("{}\n{external}", initial.replace(" B\n", "")));
+        let before = tok(api.connector.schema_from_database(None)).unwrap();
+        let after = dialect
+            .schema_from_datamodel(
+                vec![("schema.prisma".into(), next.into())],
+                Some(&namespace),
+                &NoExtensionTypes,
+            )
+            .unwrap();
+        let migration = dialect.diff(before, after, &filter);
+        let script = dialect.render_script(&migration, &Default::default()).unwrap();
+        assert!(!script.contains("ext_audit"), "{script}");
+        // The external dependency must cause an explicit database error, and
+        // the replacement transaction must leave its type, FK and data intact.
+        let error = tok(api.connector.db_execute(script)).unwrap_err();
+        assert!(!error.to_string().is_empty());
+        api.raw_cmd("ROLLBACK");
+        api.assert_schema().assert_table("ext_audit", |table| {
+            table
+                .assert_foreign_keys_count(1)
+                .assert_fk_on_columns(&["state"], |fk| fk.assert_references("Managed", &["state"]))
+        });
+        api.query_raw("SELECT CAST(state AS TEXT) AS state FROM ext_audit WHERE id=7", &[])
+            .assert_single_row(|row| row.assert_text_value("state", "A"));
+        let rows = api.query_raw("SELECT data_type FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='ext_audit' AND column_name='state'",&[]);
+        assert_eq!(
+            rows.into_single().unwrap().get("data_type").unwrap().as_str(),
+            Some("USER-DEFINED")
+        );
+    }
+}
+
 #[test_connector(tags(KingbaseOracle), namespaces("APP", "App", "zzz"))]
 fn oracle_schema_case_migrations_preserve_distinct_namespaces(mut api: TestApi) {
     let initial = format!(

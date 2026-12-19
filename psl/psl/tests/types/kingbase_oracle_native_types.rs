@@ -9,6 +9,32 @@ use KingbaseOracleNumberArguments::*;
 use KingbaseOracleType::*;
 
 #[test]
+fn integer_fields_reject_fractional_number_scales() {
+    for (scalar, native) in [("Int", "Number(12, 2)"), ("BigInt", "Number(18, 2)")] {
+        let schema = format!(
+            "datasource db {{\n provider=\"kingbase-oracle\"\n}}\nmodel Amount {{\n id Int @id\n value {scalar} @db.{native}\n}}"
+        );
+        let error = parse_unwrap_err(&schema);
+        assert!(
+            error.contains(
+                "Number with a positive scale cannot be used with Int or BigInt. Use Decimal for fractional values."
+            ),
+            "{error}"
+        );
+    }
+    for (scalar, native) in [
+        ("Int", "Number(12, 0)"),
+        ("BigInt", "Number(18, 0)"),
+        ("Decimal", "Number(12, 2)"),
+        ("Float", "Number(12, 2)"),
+    ] {
+        assert_valid(&format!(
+            "datasource db {{\n provider=\"kingbase-oracle\"\n}}\nmodel Amount {{\n id Int @id\n value {scalar} @db.{native}\n}}"
+        ));
+    }
+}
+
+#[test]
 fn provider_and_core_native_types_are_valid() {
     let schema = indoc! {r#"
         datasource db {

@@ -230,13 +230,21 @@ impl<'a> KingbaseOracle<'a> {
             return Err(Self::unsupported("MERGE upsert updating a conflict constraint"));
         }
 
+        let mut source_alias = "_prisma_source".to_owned();
+        let mut suffix = 0;
+        while table.alias.as_deref() == Some(source_alias.as_str())
+            || matches!(&table.typ, TableType::Table(name) if name == &source_alias)
+        {
+            suffix += 1;
+            source_alias = format!("_prisma_source_{suffix}");
+        }
         let source_query = Self::upsert_source_query(&columns, values)?;
         let source_columns: Vec<_> = columns.into_iter().map(Column::into_bare).collect();
         let mut on_conditions = ConditionTree::NoCondition;
 
         for constraint in constraints {
             let target = constraint.into_bare().table(table.clone());
-            let source = target.clone().table("source");
+            let source = target.clone().table(source_alias.clone());
             let condition: ConditionTree<'a> = source.equals(target).into();
             on_conditions = match on_conditions {
                 ConditionTree::NoCondition => condition,
@@ -248,36 +256,38 @@ impl<'a> KingbaseOracle<'a> {
         self.visit_table(table, true)?;
         self.write(" USING ")?;
         self.surround_with("(", ")", |visitor| visitor.visit_query(source_query))?;
-        self.write(" source ")?;
+        self.write(format!(" \"{source_alias}\" "))?;
         self.visit_row(Row::from(source_columns.clone()))?;
         self.write(" ON (")?;
         self.visit_conditions(on_conditions)?;
-        self.write(") WHEN MATCHED THEN UPDATE SET ")?;
+        self.write(")")?;
+        if !update.columns.is_empty() {
+            self.write(" WHEN MATCHED THEN UPDATE SET ")?;
 
-        let pairs = update.columns.into_iter().zip(update.values);
-        let pair_count = pairs.len();
-        for (index, (column, value)) in pairs.enumerate() {
-            self.visit_column(column.into_bare())?;
-            self.write(" = ")?;
-            self.visit_expression(value)?;
+            let pairs = update.columns.into_iter().zip(update.values);
+            let pair_count = pairs.len();
+            for (index, (column, value)) in pairs.enumerate() {
+                self.visit_column(column.into_bare())?;
+                self.write(" = ")?;
+                self.visit_expression(value)?;
 
-            if index < pair_count - 1 {
-                self.write(", ")?;
+                if index < pair_count - 1 {
+                    self.write(", ")?;
+                }
+            }
+
+            if let Some(conditions) = update.conditions {
+                self.write(" WHERE ")?;
+                self.visit_conditions(conditions)?;
             }
         }
-
-        if let Some(conditions) = update.conditions {
-            self.write(" WHERE ")?;
-            self.visit_conditions(conditions)?;
-        }
-
         self.write(" WHEN NOT MATCHED THEN INSERT")?;
         self.visit_insert_columns(source_columns.clone())?;
         self.write(" VALUES ")?;
         self.visit_row(Row::from(
             source_columns
                 .into_iter()
-                .map(|column| column.table("source"))
+                .map(|column| column.table(source_alias.clone()))
                 .collect::<Vec<_>>(),
         ))?;
 
@@ -954,7 +964,7 @@ mod tests {
             KingbaseOracle::build(insert.on_conflict(OnConflict::Update(update, vec!["id".into()]))).unwrap();
 
         assert_eq!(
-            "MERGE INTO \"users\" USING (SELECT $1 AS \"id\", $2 AS \"name\") source (\"id\",\"name\") ON (\"source\".\"id\" = \"users\".\"id\") WHEN MATCHED THEN UPDATE SET \"name\" = $3 WHERE \"users\".\"id\" = $4 WHEN NOT MATCHED THEN INSERT (\"id\",\"name\") VALUES (\"source\".\"id\",\"source\".\"name\")",
+            "MERGE INTO \"users\" USING (SELECT $1 AS \"id\", $2 AS \"name\") \"_prisma_source\" (\"id\",\"name\") ON (\"_prisma_source\".\"id\" = \"users\".\"id\") WHEN MATCHED THEN UPDATE SET \"name\" = $3 WHERE \"users\".\"id\" = $4 WHEN NOT MATCHED THEN INSERT (\"id\",\"name\") VALUES (\"_prisma_source\".\"id\",\"_prisma_source\".\"name\")",
             sql
         );
         assert_eq!(
@@ -966,6 +976,25 @@ mod tests {
             ],
             params
         );
+    }
+
+    #[test]
+    fn merge_upserts_quote_internal_alias_and_allow_empty_updates() {
+        for table in ["users", "source", "_prisma_source"] {
+            let insert: Insert<'_> = Insert::single_into(table).value("id", 1).value("name", "kept").into();
+            let (sql, _) =
+                KingbaseOracle::build(insert.on_conflict(OnConflict::Update(Update::table(table), vec!["id".into()])))
+                    .unwrap();
+            let alias = if table == "_prisma_source" {
+                "_prisma_source_1"
+            } else {
+                "_prisma_source"
+            };
+            assert!(sql.contains(&format!(") \"{alias}\" (")), "{sql}");
+            assert!(sql.contains(&format!("\"{alias}\".\"id\"")), "{sql}");
+            assert!(!sql.contains("WHEN MATCHED"), "{sql}");
+            assert!(sql.contains("WHEN NOT MATCHED THEN INSERT"), "{sql}");
+        }
     }
 
     #[test]

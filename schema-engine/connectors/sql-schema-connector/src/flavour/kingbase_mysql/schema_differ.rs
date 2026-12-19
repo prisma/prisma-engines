@@ -86,8 +86,9 @@ impl SqlSchemaDifferFlavour for KingbaseMysqlSchemaDifferFlavour {
         &self,
         columns: MigrationPair<TableColumnWalker<'_>>,
     ) -> bool {
-        // R3 rejects dropping the key on an identity column. MODIFY can widen
-        // INT to BIGINT while keeping the existing key and its dependencies.
+        // R3 rejects dropping the key on an auto-increment column. Integer
+        // widening can retain it, including when AUTO_INCREMENT is removed
+        // by the MODIFY statement following a USING conversion.
         !(columns.previous.is_autoincrement()
             && matches!(
                 (
@@ -95,6 +96,7 @@ impl SqlSchemaDifferFlavour for KingbaseMysqlSchemaDifferFlavour {
                     columns.next.column_native_type::<KingbaseMySqlType>()
                 ),
                 (Some(KingbaseMySqlType::Int), Some(KingbaseMySqlType::BigInt))
+                    | (Some(KingbaseMySqlType::SmallInt), Some(KingbaseMySqlType::Int))
             ))
     }
 
@@ -184,6 +186,12 @@ impl SqlSchemaDifferFlavour for KingbaseMysqlSchemaDifferFlavour {
     }
 
     fn should_recreate_fks_covered_by_deleted_indexes(&self) -> bool {
+        // Referencing-side indexes are optional in KES; dropping one does not
+        // require dropping and recreating the foreign key.
+        false
+    }
+
+    fn indexes_should_be_recreated_after_column_drop(&self) -> bool {
         true
     }
 

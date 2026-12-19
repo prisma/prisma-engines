@@ -570,7 +570,9 @@ impl<'a> FulltextExpressionParser<'a> {
         } else {
             self.consume_identifier("textcat")?;
             self.consume(FulltextToken::LeftParen)?;
-            let mut columns = vec![self.parse_coalesce()?];
+            // The renderer builds left-associated documents; older indexes
+            // can be right-associated. Both sides are complete documents.
+            let mut columns = self.parse_document()?;
             self.consume(FulltextToken::Comma)?;
             self.consume_identifier("textcat")?;
             self.consume(FulltextToken::LeftParen)?;
@@ -1012,12 +1014,36 @@ impl<'a> SqlSchemaDescriber<'a> {
     }
 
     fn parse_int_default(value: &str) -> Option<PrismaValue> {
-        let value = value
-            .split_once("::")
-            .map_or(value, |(value, _)| value)
-            .trim_matches('\'');
+        Self::parse_int(Self::integer_default_literal(value)?)
+    }
 
-        Self::parse_int(value)
+    fn integer_default_literal(value: &str) -> Option<&str> {
+        let value = value.trim();
+        let (literal, suffix) = match Self::quoted_default_parts(value) {
+            Some((literal, suffix)) => (&literal[1..literal.len() - 1], suffix),
+            None if value.contains('\'') => return None,
+            None => value.find("::").map_or((value, ""), |offset| value.split_at(offset)),
+        };
+        if !suffix.is_empty() {
+            let number = literal.trim().parse::<i64>().ok()?;
+            for cast in suffix.strip_prefix("::")?.split("::") {
+                let cast = cast.trim().to_ascii_lowercase();
+                let cast = cast
+                    .strip_prefix("pg_catalog.")
+                    .or_else(|| cast.strip_prefix("sys_catalog."))
+                    .unwrap_or(&cast);
+                let preserves_value = match cast {
+                    "smallint" | "int2" => i16::try_from(number).is_ok(),
+                    "int" | "integer" | "int4" => i32::try_from(number).is_ok(),
+                    "int8" | "bigint" => true,
+                    _ => false,
+                };
+                if !preserves_value {
+                    return None;
+                }
+            }
+        }
+        Some(literal.trim())
     }
 
     /// Only normalize casts that preserve a numeric literal at the column's
@@ -1087,12 +1113,7 @@ impl<'a> SqlSchemaDescriber<'a> {
     }
 
     fn parse_big_int_default(value: &str) -> Option<PrismaValue> {
-        let value = value
-            .split_once("::")
-            .map_or(value, |(value, _)| value)
-            .trim_matches('\'');
-
-        Self::parse_big_int(value)
+        Self::parse_big_int(Self::integer_default_literal(value)?)
     }
 
     fn get_column_type(
@@ -1141,51 +1162,36 @@ impl<'a> SqlSchemaDescriber<'a> {
                 (ColumnTypeFamily::BigInt, Some(KingbaseMySqlType::UnsignedBigInt))
             }
             "bigint" => (ColumnTypeFamily::BigInt, Some(KingbaseMySqlType::BigInt)),
-            "decimal" | "numeric" | "number" => (
-                ColumnTypeFamily::Decimal,
-                Some(KingbaseMySqlType::Decimal(Some((
-                    precision.numeric_precision.unwrap(),
-                    precision.numeric_scale.unwrap(),
-                )))),
-            ),
+            "decimal" | "numeric" | "number" => match precision.numeric_precision.zip(precision.numeric_scale) {
+                Some(args) => (ColumnTypeFamily::Decimal, Some(KingbaseMySqlType::Decimal(Some(args)))),
+                None => {
+                    // Unqualified NUMERIC/DECIMAL defaults to (10, 0) in MySQL
+                    // mode. Preserve the catalog spelling of an unconstrained
+                    // numeric so migration replay does not narrow its precision.
+                    let description = if full_data_type.trim().eq_ignore_ascii_case("numeric") {
+                        "pg_catalog.numeric"
+                    } else {
+                        full_data_type
+                    };
+                    (ColumnTypeFamily::Unsupported(description.into()), None)
+                }
+            },
             "boolean" => (ColumnTypeFamily::Boolean, None),
             "float" => (ColumnTypeFamily::Float, Some(KingbaseMySqlType::Float)),
             "float4" => (ColumnTypeFamily::Float, Some(KingbaseMySqlType::Float)),
             "double" => (ColumnTypeFamily::Float, Some(KingbaseMySqlType::Double)),
             "double precision" => (ColumnTypeFamily::Float, Some(KingbaseMySqlType::Double)),
 
-            "char" => (
-                ColumnTypeFamily::String,
-                Some(KingbaseMySqlType::Char(
-                    Self::extract_precision(full_data_type)
-                        .or(precision.character_maximum_length)
-                        .unwrap(),
-                )),
-            ),
-            "character" => (
-                ColumnTypeFamily::String,
-                Some(KingbaseMySqlType::Char(
-                    Self::extract_precision(full_data_type)
-                        .or(precision.character_maximum_length)
-                        .unwrap(),
-                )),
-            ),
-            "bpchar" => (
-                ColumnTypeFamily::String,
-                Some(KingbaseMySqlType::Char(
-                    Self::extract_precision(full_data_type)
-                        .or(precision.character_maximum_length)
-                        .unwrap(),
-                )),
-            ),
-            "varchar" => (
-                ColumnTypeFamily::String,
-                Some(KingbaseMySqlType::VarChar(
-                    Self::extract_precision(full_data_type)
-                        .or(precision.character_maximum_length)
-                        .unwrap(),
-                )),
-            ),
+            "char" | "character" | "bpchar" => {
+                match Self::extract_precision(full_data_type).or(precision.character_maximum_length) {
+                    Some(length) => (ColumnTypeFamily::String, Some(KingbaseMySqlType::Char(length))),
+                    None => (ColumnTypeFamily::Unsupported(full_data_type.into()), None),
+                }
+            }
+            "varchar" => match Self::extract_precision(full_data_type).or(precision.character_maximum_length) {
+                Some(length) => (ColumnTypeFamily::String, Some(KingbaseMySqlType::VarChar(length))),
+                None => (ColumnTypeFamily::Unsupported(full_data_type.into()), None),
+            },
             "text" => (ColumnTypeFamily::String, Some(KingbaseMySqlType::Text)),
             "tinytext" => (ColumnTypeFamily::String, Some(KingbaseMySqlType::TinyText)),
             "mediumtext" => (ColumnTypeFamily::String, Some(KingbaseMySqlType::MediumText)),
@@ -1243,22 +1249,14 @@ impl<'a> SqlSchemaDescriber<'a> {
                         .unwrap_or(1),
                 )),
             ),
-            "binary" => (
-                ColumnTypeFamily::Binary,
-                Some(KingbaseMySqlType::Binary(
-                    Self::extract_precision(full_data_type)
-                        .or(precision.character_maximum_length)
-                        .unwrap(),
-                )),
-            ),
-            "varbinary" => (
-                ColumnTypeFamily::Binary,
-                Some(KingbaseMySqlType::VarBinary(
-                    Self::extract_precision(full_data_type)
-                        .or(precision.character_maximum_length)
-                        .unwrap(),
-                )),
-            ),
+            "binary" => match Self::extract_precision(full_data_type).or(precision.character_maximum_length) {
+                Some(length) => (ColumnTypeFamily::Binary, Some(KingbaseMySqlType::Binary(length))),
+                None => (ColumnTypeFamily::Unsupported(full_data_type.into()), None),
+            },
+            "varbinary" => match Self::extract_precision(full_data_type).or(precision.character_maximum_length) {
+                Some(length) => (ColumnTypeFamily::Binary, Some(KingbaseMySqlType::VarBinary(length))),
+                None => (ColumnTypeFamily::Unsupported(full_data_type.into()), None),
+            },
             "blob" => (ColumnTypeFamily::Binary, Some(KingbaseMySqlType::Blob)),
             "tinyblob" => (ColumnTypeFamily::Binary, Some(KingbaseMySqlType::TinyBlob)),
             "mediumblob" => (ColumnTypeFamily::Binary, Some(KingbaseMySqlType::MediumBlob)),
@@ -1322,7 +1320,7 @@ impl<'a> SqlSchemaDescriber<'a> {
     fn extract_precision(input: &str) -> Option<u32> {
         static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r".*\(([0-9]+)(?:,[0-9]+)?\)").unwrap());
         RE.captures(input)
-            .and_then(|cap| cap.get(1).map(|precision| precision.as_str().parse::<u32>().unwrap()))
+            .and_then(|cap| cap.get(1)?.as_str().parse::<u32>().ok())
     }
 
     /// Only remove typmod-free character casts whose literal representation is
@@ -1333,9 +1331,15 @@ impl<'a> SqlSchemaDescriber<'a> {
             return Some(literal);
         }
         let casts = suffix.strip_prefix("::")?;
+        let mut bpchar = false;
         casts
             .split("::")
             .all(|cast| {
+                let cast = cast.trim();
+                if bpchar && !cast.eq_ignore_ascii_case("bpchar") {
+                    return false;
+                }
+                bpchar |= cast.eq_ignore_ascii_case("bpchar");
                 // Converting bpchar to varchar/text strips trailing
                 // spaces; normalize it only for a CHAR target.
                 matches!(
@@ -1554,6 +1558,201 @@ mod tests {
         numeric_default_expressions_match, prefix_index_column, push_index_rows,
     };
     use crate::{ColumnArity, ColumnTypeFamily, DefaultValue, Precision, PrismaValue, SqlSchema};
+
+    #[test]
+    fn integer_defaults_only_normalize_complete_integer_casts() {
+        for literal in [
+            "1",
+            "1::integer",
+            "'1'::bigint",
+            " 1 :: pg_catalog.int4::int8 ",
+            "1::sys_catalog.int2",
+        ] {
+            assert_eq!(
+                SqlSchemaDescriber::parse_int_default(literal),
+                Some(PrismaValue::Int(1)),
+                "{literal}"
+            );
+            assert_eq!(
+                SqlSchemaDescriber::parse_big_int_default(literal),
+                Some(PrismaValue::BigInt(1)),
+                "{literal}"
+            );
+        }
+        for expression in [
+            "1::integer + 2",
+            "(1::int4) * 3",
+            "'1'::int8 + 2",
+            "1::int4::text",
+            "1::numeric(2,0)",
+            "1::public.integer",
+            "'1::int4'",
+            "1::year",
+            "1::",
+            "2147483648::int8::int4",
+            "32768::smallint",
+        ] {
+            assert_eq!(SqlSchemaDescriber::parse_int_default(expression), None, "{expression}");
+            assert_eq!(
+                SqlSchemaDescriber::parse_big_int_default(expression),
+                None,
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn precision_extraction_rejects_overflow_without_panicking() {
+        assert_eq!(SqlSchemaDescriber::extract_precision("varchar(20)"), Some(20));
+        assert_eq!(SqlSchemaDescriber::extract_precision("numeric(10,2)"), Some(10));
+        for typ in ["varchar(4294967296)", "varchar(99999999999999999999999999)", "varchar"] {
+            assert_eq!(SqlSchemaDescriber::extract_precision(typ), None, "{typ}");
+        }
+    }
+
+    #[test]
+    fn bpchar_to_text_cast_chains_keep_the_sql_expression() {
+        for native in [
+            KingbaseMySqlType::Char(5),
+            KingbaseMySqlType::VarChar(30),
+            KingbaseMySqlType::Text,
+        ] {
+            for expression in [
+                "'a '::bpchar::text",
+                "'a '::bpchar::varchar",
+                "'a '::text::bpchar::text",
+            ] {
+                assert_eq!(
+                    SqlSchemaDescriber::string_default_literal(expression, Some(&native)),
+                    None,
+                    "{expression}/{native:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unbounded_character_and_binary_columns_keep_database_types() {
+        for data_type in ["char", "character", "bpchar", "varchar", "binary", "varbinary"] {
+            let column = SqlSchemaDescriber::get_column_type(
+                ("legacy", "value"),
+                (data_type, data_type),
+                Precision {
+                    character_maximum_length: None,
+                    numeric_precision: None,
+                    numeric_scale: None,
+                    time_precision: None,
+                },
+                ColumnArity::Nullable,
+                &mut SqlSchema::default(),
+                None,
+            );
+            assert_eq!(column.family, ColumnTypeFamily::Unsupported(data_type.into()));
+            assert_eq!(column.full_data_type, data_type);
+            assert_eq!(column.arity, ColumnArity::Nullable);
+            assert!(column.native_type.is_none());
+        }
+    }
+
+    #[test]
+    fn unbounded_numeric_columns_keep_unconstrained_catalog_type() {
+        for data_type in ["decimal", "numeric", "number"] {
+            let column = SqlSchemaDescriber::get_column_type(
+                ("legacy", "value"),
+                (data_type, "numeric"),
+                Precision {
+                    character_maximum_length: None,
+                    numeric_precision: None,
+                    numeric_scale: None,
+                    time_precision: None,
+                },
+                ColumnArity::Required,
+                &mut SqlSchema::default(),
+                None,
+            );
+            assert_eq!(
+                column.family,
+                ColumnTypeFamily::Unsupported("pg_catalog.numeric".into())
+            );
+            assert_eq!(column.full_data_type, "numeric");
+            assert_eq!(column.arity, ColumnArity::Required);
+            assert!(column.native_type.is_none());
+        }
+    }
+
+    #[test]
+    fn incomplete_numeric_metadata_keeps_displayed_parameters() {
+        for (numeric_precision, numeric_scale) in [(None, None), (Some(18), None), (None, Some(7))] {
+            let column = SqlSchemaDescriber::get_column_type(
+                ("legacy", "value"),
+                ("numeric", "numeric(18,7)"),
+                Precision {
+                    character_maximum_length: None,
+                    numeric_precision,
+                    numeric_scale,
+                    time_precision: None,
+                },
+                ColumnArity::Required,
+                &mut SqlSchema::default(),
+                None,
+            );
+            assert_eq!(column.family, ColumnTypeFamily::Unsupported("numeric(18,7)".into()));
+            assert!(column.native_type.is_none());
+        }
+    }
+
+    #[test]
+    fn bounded_columns_keep_native_types_and_zero_lengths() {
+        for (data_type, full_data_type, catalog_length, expected) in [
+            ("char", "character(8)", None, KingbaseMySqlType::Char(8)),
+            ("character", "character", Some(1), KingbaseMySqlType::Char(1)),
+            ("bpchar", "character(8)", Some(8), KingbaseMySqlType::Char(8)),
+            ("varchar", "character varying(23)", None, KingbaseMySqlType::VarChar(23)),
+            ("varchar", "varchar", Some(23), KingbaseMySqlType::VarChar(23)),
+            ("char", "character(0)", Some(0), KingbaseMySqlType::Char(0)),
+            ("varchar", "varchar(0)", Some(0), KingbaseMySqlType::VarChar(0)),
+            ("binary", "binary(4)", None, KingbaseMySqlType::Binary(4)),
+            ("varbinary", "varbinary", Some(12), KingbaseMySqlType::VarBinary(12)),
+        ] {
+            let column = SqlSchemaDescriber::get_column_type(
+                ("legacy", "value"),
+                (data_type, full_data_type),
+                Precision {
+                    character_maximum_length: catalog_length,
+                    numeric_precision: None,
+                    numeric_scale: None,
+                    time_precision: None,
+                },
+                ColumnArity::Nullable,
+                &mut SqlSchema::default(),
+                None,
+            );
+            assert_eq!(
+                column.native_type.unwrap().downcast_ref::<KingbaseMySqlType>(),
+                &expected
+            );
+        }
+        for data_type in ["decimal", "numeric", "number", "numeric(12,3)"] {
+            let column = SqlSchemaDescriber::get_column_type(
+                ("legacy", "value"),
+                (data_type, "numeric(12,3)"),
+                Precision {
+                    character_maximum_length: None,
+                    numeric_precision: Some(12),
+                    numeric_scale: Some(3),
+                    time_precision: None,
+                },
+                ColumnArity::Nullable,
+                &mut SqlSchema::default(),
+                None,
+            );
+            assert_eq!(column.family, ColumnTypeFamily::Decimal);
+            assert_eq!(
+                column.native_type.unwrap().downcast_ref::<KingbaseMySqlType>(),
+                &KingbaseMySqlType::Decimal(Some((12, 3)))
+            );
+        }
+    }
 
     #[test]
     fn enum_columns_use_catalog_metadata_instead_of_displayed_type_names() {
@@ -2292,6 +2491,32 @@ mod tests {
             fulltext_index_columns(Some(expression)),
             Some(vec!["title".to_owned(), "content".to_owned()])
         );
+    }
+
+    #[test]
+    fn fulltext_documents_accept_left_and_right_association() {
+        let leaf = |name: &str| format!("COALESCE({name}, '')");
+        for names in [vec!["a", "b", "c"], vec!["a", "b", "c", "d"]] {
+            let left = names
+                .iter()
+                .map(|name| leaf(name))
+                .reduce(|left, right| format!("textcat({left},textcat(' ',{right}))"))
+                .unwrap();
+            let right = names
+                .iter()
+                .rev()
+                .map(|name| leaf(name))
+                .reduce(|right, left| format!("textcat({left},textcat(' ',{right}))"))
+                .unwrap();
+            for document in [left, right] {
+                let expression = format!("to_tsvector('simple',{document})");
+                assert_eq!(
+                    fulltext_index_columns(Some(&expression)),
+                    Some(names.iter().map(|name| name.to_string()).collect()),
+                    "{expression}"
+                );
+            }
+        }
     }
 
     #[test]

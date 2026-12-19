@@ -14,6 +14,10 @@ impl SqlSchemaCalculatorFlavour for KingbaseMysqlSchemaCalculatorFlavour {
         psl::builtin_connectors::KINGBASE_MYSQL
     }
 
+    fn supports_literal_default(&self, family: &sql::ColumnTypeFamily) -> bool {
+        !matches!(family, sql::ColumnTypeFamily::Json | sql::ColumnTypeFamily::Binary)
+    }
+
     fn calculate_enums(&self, ctx: &mut Context<'_>) {
         let enum_fields = ctx
             .datamodel

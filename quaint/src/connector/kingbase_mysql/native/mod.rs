@@ -7,6 +7,7 @@
 mod column_type;
 mod conversion;
 mod error;
+mod transaction;
 
 use column_type::column_type_from_column;
 
@@ -94,6 +95,7 @@ impl KingbaseMysqlUrl {
         if let Some(password) = self.url.password() {
             config.password(percent_decode(password.as_bytes()).collect::<Vec<_>>());
         }
+        let mut ports = Vec::new();
         if let Some(host) = self.url.host_str().filter(|host| !host.is_empty()) {
             let hosts = host.split(',').collect::<Vec<_>>();
             for (index, host) in hosts.iter().enumerate() {
@@ -122,11 +124,15 @@ impl KingbaseMysqlUrl {
                     }
                 }
                 // Preserve the driver's ordering for comma-separated authority hosts.
-                config.port(if index + 1 == hosts.len() { self.port() } else { 5432 });
+                ports.push(if index + 1 == hosts.len() {
+                    self.port()
+                } else {
+                    super::DEFAULT_KINGBASE_MYSQL_PORT
+                });
             }
         }
         if let Some(database) = self.dbname() {
-            config.dbname(decode(database)?);
+            config.dbname(database);
         }
 
         let params = &self.query_params;
@@ -135,9 +141,6 @@ impl KingbaseMysqlUrl {
         }
         if let Some(password) = &params.password.0 {
             config.password(password);
-        }
-        if let Some(database) = &params.dbname {
-            config.dbname(database);
         }
         if let Some(options) = &params.options {
             config.options(options);
@@ -156,8 +159,21 @@ impl KingbaseMysqlUrl {
         for address in &params.hostaddrs {
             config.hostaddr(*address);
         }
-        for port in &params.ports {
-            config.port(*port);
+        let host_count = config.get_hosts().len().max(config.get_hostaddrs().len());
+        if params.ports.is_empty() {
+            ports.resize(host_count, self.port());
+        } else if params.ports.len() == 1 {
+            ports = vec![params.ports[0]; host_count];
+        } else if params.ports.len() == host_count {
+            ports.clone_from(&params.ports);
+        } else {
+            return Err(Error::builder(ErrorKind::DatabaseUrlIsInvalid(
+                "number of ports must match number of hosts".into(),
+            ))
+            .build());
+        }
+        for port in ports {
+            config.port(port);
         }
         if let Some(timeout) = params.driver_connect_timeout {
             config.connect_timeout(timeout);
@@ -212,7 +228,9 @@ impl KingbaseMysqlUrl {
         }
         config.pgbouncer_mode(self.pg_bouncer());
         let schema = self.schema().unwrap_or(super::DEFAULT_KINGBASE_MYSQL_SCHEMA);
-        config.search_path(format!("\"{}\"", schema.replace('"', "\"\"")));
+        if !self.pg_bouncer() {
+            config.search_path(format!("\"{}\"", schema.replace('"', "\"\"")));
+        }
         Ok(config)
     }
 }
@@ -222,6 +240,13 @@ impl KingbaseMysql {
         let config = url.to_config()?;
         let tls = make_tls_connector(url.ssl_params())?;
         let (client, connection) = timeout::connect(url.connect_timeout(), config.connect(tls)).await?;
+
+        if client.compatible_mode() != kingbase_tokio_postgres::CompatibleMode::Mysql {
+            return Err(Error::builder(ErrorKind::QueryInvalidInput(format!(
+                "Kingbase MySQL requires MySQL compatibility mode, but the driver detected {:?}. Check database_mode and permission to read pg_settings.",
+                client.compatible_mode()
+            ))).build());
+        }
 
         let handle = tokio::spawn(
             connection
@@ -233,7 +258,7 @@ impl KingbaseMysql {
                 .with_current_subscriber(),
         );
 
-        Ok(Self {
+        let connection = Self {
             client,
             handle,
             socket_timeout: url.socket_timeout(),
@@ -241,7 +266,14 @@ impl KingbaseMysql {
             is_healthy: AtomicBool::new(true),
             logical_index_names: RwLock::new(HashMap::new()),
             transaction_active: AtomicBool::new(false),
-        })
+        };
+        if url.pg_bouncer() {
+            let schema = url.schema().unwrap_or(super::DEFAULT_KINGBASE_MYSQL_SCHEMA);
+            connection
+                .raw_cmd(&format!("SET search_path TO \"{}\"", schema.replace('"', "\"\"")))
+                .await?;
+        }
+        Ok(connection)
     }
 
     async fn refresh_index_names(&self) {
@@ -943,15 +975,23 @@ impl Queryable for KingbaseMysql {
 
     async fn raw_cmd(&self, cmd: &str) -> crate::Result<()> {
         trace::query(DB_SYSTEM_NAME, cmd, &[], move || async move {
-            let command = cmd.trim().trim_end_matches(';').trim();
-            if command.eq_ignore_ascii_case("BEGIN") {
+            let transitions = transaction::transitions(cmd);
+            let was_active = self.transaction_active.load(Ordering::SeqCst);
+            if transitions.contains(&true) {
                 // Read before BEGIN: after a constraint error this session cannot
                 // run catalog queries until the caller rolls the transaction back.
                 self.refresh_index_names().await;
+                // A later statement in a BEGIN batch can fail and abort the
+                // transaction before simple_query returns its error.
+                self.transaction_active.store(true, Ordering::SeqCst);
             }
             let names = super::error::index_names_from_sql(cmd);
             let has_index_comments = !names.is_empty();
             if let Err(error) = self.perform_io(self.client.simple_query(cmd)).await {
+                if error.original_code() == Some("42601") {
+                    // The server parses the whole batch before executing BEGIN.
+                    self.transaction_active.store(was_active, Ordering::SeqCst);
+                }
                 if let ErrorKind::UniqueConstraintViolation {
                     constraint: crate::error::DatabaseConstraint::Index(physical),
                 } = error.kind()
@@ -970,10 +1010,8 @@ impl Queryable for KingbaseMysql {
                 }
                 return Err(error);
             }
-            if command.eq_ignore_ascii_case("BEGIN") {
-                self.transaction_active.store(true, Ordering::SeqCst);
-            } else if command.eq_ignore_ascii_case("COMMIT") || command.eq_ignore_ascii_case("ROLLBACK") {
-                self.transaction_active.store(false, Ordering::SeqCst);
+            if let Some(active) = transitions.last() {
+                self.transaction_active.store(*active, Ordering::SeqCst);
             }
             if has_index_comments {
                 self.refresh_index_names().await;

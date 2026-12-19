@@ -87,6 +87,125 @@ async fn native_type_columns_are_introspected(api: &mut TestApi) -> TestResult {
 }
 
 #[test_connector(tags(KingbaseMysql))]
+async fn unbounded_native_types_introspect_and_recreate_without_changes(api: &mut TestApi) -> TestResult {
+    use psl::parser_database::NoExtensionTypes;
+    use schema_connector::{SchemaConnector, SchemaFilter};
+
+    api.raw_cmd(
+        r#"
+        CREATE TABLE legacy_unbounded (
+            id INT PRIMARY KEY,
+            bare_varchar VARCHAR DEFAULT 'kept',
+            bare_bpchar BPCHAR DEFAULT 'tag',
+            amount pg_catalog.numeric DEFAULT 12345678901234567890.123456789,
+            bare_numeric NUMERIC,
+            bare_number NUMBER,
+            bare_char CHAR,
+            bare_binary BINARY,
+            sized_varchar VARCHAR(23),
+            sized_char CHAR(8),
+            sized_varbinary VARBINARY(12),
+            sized_numeric NUMERIC(12,3),
+            zero_char CHAR(0),
+            zero_varchar VARCHAR(0)
+        );
+        CREATE INDEX legacy_unbounded_varchar_idx ON legacy_unbounded(bare_varchar);
+        CREATE INDEX legacy_unbounded_bpchar_idx ON legacy_unbounded(bare_bpchar);
+        INSERT INTO legacy_unbounded(id) VALUES(1);
+        "#,
+    )
+    .await;
+
+    let catalog_query = r#"
+        SELECT attname, pg_catalog.format_type(atttypid, atttypmod) AS physical_type
+        FROM pg_catalog.pg_attribute
+        WHERE attrelid = 'legacy_unbounded'::regclass AND attnum > 0 AND NOT attisdropped
+        ORDER BY attnum
+    "#;
+    let original_types = api.database().query_raw(catalog_query, &[]).await?;
+    let dml = api.introspect_dml().await?;
+    let normalized = dml
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "bare_varchar Unsupported(\"varchar\")?",
+        "bare_bpchar Unsupported(\"bpchar\")?",
+        "amount Unsupported(\"pg_catalog.numeric\")?",
+        "bare_numeric Decimal? @db.Decimal(10, 0)",
+        "bare_number Decimal? @db.Decimal(10, 0)",
+        "bare_char String? @db.Char(1)",
+        "bare_binary Bytes? @db.Binary(1)",
+        "sized_varchar String? @db.VarChar(23)",
+        "sized_char String? @db.Char(8)",
+        "sized_varbinary Bytes? @db.VarBinary(12)",
+        "sized_numeric Decimal? @db.Decimal(12, 3)",
+        "zero_char String? @db.Char(0)",
+        "zero_varchar String? @db.VarChar(0)",
+    ] {
+        assert!(normalized.contains(expected), "missing {expected} in:\n{dml}");
+    }
+    let schema = format!("{}\n{dml}", api.pure_config());
+    psl::parse_schema_without_extensions(&schema).unwrap();
+    assert_eq!(api.re_introspect_dml(&dml).await?, dml);
+
+    let dialect = api.api.schema_dialect();
+    let default_namespace = api.api.default_runtime_namespace().map(str::to_owned);
+    let calculated = dialect.schema_from_datamodel(
+        vec![("schema.prisma".into(), schema.into())],
+        default_namespace.as_deref(),
+        &NoExtensionTypes,
+    )?;
+    let described = api.api.schema_from_database(None).await?;
+    let migration = dialect.diff(described, calculated, &SchemaFilter::default());
+    assert!(
+        dialect.migration_is_empty(&migration),
+        "{}",
+        dialect.migration_summary(&migration)
+    );
+
+    let described = api.api.schema_from_database(None).await?;
+    let recreate = dialect.diff(dialect.empty_database_schema(), described, &SchemaFilter::default());
+    let script = dialect.render_script(&recreate, &Default::default())?;
+    assert!(script.contains("pg_catalog.numeric"), "{script}");
+    api.raw_cmd("DROP TABLE legacy_unbounded").await;
+    api.raw_cmd(&script).await;
+    let recreated_types = api.database().query_raw(catalog_query, &[]).await?;
+    let physical_types = |rows: quaint::prelude::ResultSet| {
+        rows.into_iter()
+            .map(|row| {
+                (
+                    row.get("attname").unwrap().as_str().unwrap().to_owned(),
+                    row.get("physical_type").unwrap().as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(physical_types(original_types), physical_types(recreated_types));
+    assert_eq!(api.introspect_dml().await?, dml);
+
+    // Replaying DECIMAL without a precision would turn the amount into (10,0)
+    // and reject this default. Check the exact value after a real insertion.
+    api.raw_cmd("INSERT INTO legacy_unbounded(id) VALUES(2)").await;
+    let row = api
+        .database()
+        .query_raw(
+            "SELECT bare_varchar, bare_bpchar, CAST(amount AS TEXT) AS amount FROM legacy_unbounded",
+            &[],
+        )
+        .await?
+        .into_single()?;
+    assert_eq!(row.get("bare_varchar").unwrap().as_str(), Some("kept"));
+    assert_eq!(row.get("bare_bpchar").unwrap().as_str(), Some("tag"));
+    assert_eq!(
+        row.get("amount").unwrap().as_str(),
+        Some("12345678901234567890.123456789")
+    );
+    Ok(())
+}
+
+#[test_connector(tags(KingbaseMysql))]
 async fn full_column_text_and_blob_keys_introspect_to_valid_psl(api: &mut TestApi) -> TestResult {
     for (index, native_type) in [
         "TEXT",

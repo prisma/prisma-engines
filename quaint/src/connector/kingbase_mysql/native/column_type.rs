@@ -157,7 +157,7 @@ macro_rules! create_pg_mapping {
 // ColumnType(<accepted data>) => [KingbaseType(s)...]
 create_pg_mapping! {
   Boolean(Option<bool>) => [BOOL],
-  Int32(Option<i32>) => [INT2, INT4, MYSQL_TINYINT, MYSQL_INT1, MYSQL_INT3, MYSQL_MEDIUMINT, MYSQL_MIDDLEINT, MYSQL_YEAR],
+  Int32(Option<i32>) => [INT2, INT4, MYSQL_TINYINT, MYSQL_INT1, MYSQL_INT3, MYSQL_MEDIUMINT, MYSQL_MIDDLEINT, MYSQL_YEAR, MYSQL_UNSIGNED_TINYINT, MYSQL_UNSIGNED_SMALLINT, MYSQL_UNSIGNED_MEDIUMINT],
   Int64(Option<i64>) => [INT8, OID, MYSQL_UINT4, MYSQL_UINT8],
   Float(Option<f32>) => [FLOAT4],
   Double(Option<f64>) => [FLOAT8],

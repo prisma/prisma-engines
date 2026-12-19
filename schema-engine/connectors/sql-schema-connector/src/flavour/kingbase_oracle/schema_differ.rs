@@ -15,15 +15,16 @@ pub(crate) struct KingbaseOracleSchemaDifferFlavour;
 
 impl SqlSchemaDifferFlavour for KingbaseOracleSchemaDifferFlavour {
     fn contains_table(&self, tables: &[String], namespace: Option<&str>, table_name: &str) -> bool {
+        let normalize = sql_schema_describer::kingbase_oracle::normalize_namespace;
+        let table_name = normalize(table_name);
         let Some(namespace) = namespace else {
-            return tables.iter().any(|table| table == table_name);
+            return tables.iter().any(|table| normalize(table) == table_name);
         };
-        let namespace = sql_schema_describer::kingbase_oracle::normalize_namespace(namespace);
-        let suffix = format!(".{table_name}");
+        let namespace = normalize(namespace);
         tables.iter().any(|table| {
             table
-                .strip_suffix(&suffix)
-                .is_some_and(|schema| sql_schema_describer::kingbase_oracle::normalize_namespace(schema) == namespace)
+                .rsplit_once('.')
+                .is_some_and(|(schema, name)| normalize(schema) == namespace && normalize(name) == table_name)
         })
     }
 
@@ -118,6 +119,7 @@ impl SqlSchemaDifferFlavour for KingbaseOracleSchemaDifferFlavour {
     fn push_enum_steps(&self, steps: &mut Vec<SqlMigrationStep>, db: &DifferDatabase<'_>) {
         for enum_differ in db.enum_pairs() {
             let mut alter_enum = AlterEnum {
+                external_tables: Default::default(),
                 id: enum_differ.enums.map(|enm| enm.id),
                 created_variants: enum_differ.created_values().map(str::to_owned).collect(),
                 dropped_variants: enum_differ.dropped_values().map(str::to_owned).collect(),
@@ -128,6 +130,16 @@ impl SqlSchemaDifferFlavour for KingbaseOracleSchemaDifferFlavour {
                 continue;
             }
 
+            if !db.filter.external_tables.is_empty() {
+                alter_enum.external_tables = db.schemas.map(|schema| {
+                    schema
+                        .describer_schema
+                        .table_walkers()
+                        .filter(|table| db.is_table_external(table))
+                        .map(|table| table.id)
+                        .collect()
+                });
+            }
             push_alter_enum_previous_usages_as_default(db, &mut alter_enum);
             steps.push(SqlMigrationStep::AlterEnum(alter_enum));
         }
@@ -145,7 +157,7 @@ impl SqlSchemaDifferFlavour for KingbaseOracleSchemaDifferFlavour {
     }
 
     fn should_recreate_fks_covered_by_deleted_indexes(&self) -> bool {
-        true
+        false
     }
 }
 
@@ -289,21 +301,21 @@ fn oracle_type_change(previous: KingbaseOracleType, next: KingbaseOracleType) ->
             })
         }
         (
-            KingbaseOracleType::Char(previous) | KingbaseOracleType::VarChar2(previous),
-            KingbaseOracleType::Char(next) | KingbaseOracleType::VarChar2(next),
-        ) => Some(if length_can_represent(next, previous) {
-            SafeCast
-        } else {
-            RiskyCast
-        }),
-        (
-            KingbaseOracleType::NChar(previous) | KingbaseOracleType::NVarChar2(previous),
-            KingbaseOracleType::NChar(next) | KingbaseOracleType::NVarChar2(next),
-        ) => Some(if length_can_represent(next, previous) {
-            SafeCast
-        } else {
-            RiskyCast
-        }),
+            previous @ (KingbaseOracleType::Char(_)
+            | KingbaseOracleType::VarChar2(_)
+            | KingbaseOracleType::NChar(_)
+            | KingbaseOracleType::NVarChar2(_)),
+            next @ (KingbaseOracleType::Char(_)
+            | KingbaseOracleType::VarChar2(_)
+            | KingbaseOracleType::NChar(_)
+            | KingbaseOracleType::NVarChar2(_)),
+        ) => Some(
+            if length_can_represent(character_length(next), character_length(previous)) {
+                SafeCast
+            } else {
+                RiskyCast
+            },
+        ),
         (KingbaseOracleType::CharByte(previous), KingbaseOracleType::CharByte(next))
         | (KingbaseOracleType::VarChar2Byte(previous), KingbaseOracleType::VarChar2Byte(next)) => {
             Some(if next >= previous { SafeCast } else { RiskyCast })
@@ -401,6 +413,14 @@ fn number_can_represent(target: KingbaseOracleNumberArguments, source: KingbaseO
     }
 }
 
+fn character_length(native: KingbaseOracleType) -> Option<u32> {
+    match native {
+        KingbaseOracleType::Char(length) | KingbaseOracleType::NChar(length) => Some(length.unwrap_or(1)),
+        KingbaseOracleType::VarChar2(length) | KingbaseOracleType::NVarChar2(length) => length,
+        _ => unreachable!("character length requires a character type"),
+    }
+}
+
 fn length_can_represent(next: Option<u32>, previous: Option<u32>) -> bool {
     match (previous, next) {
         (_, None) => true,
@@ -433,6 +453,26 @@ fn is_character_or_lob(native_type: KingbaseOracleType) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn external_table_matching_folds_uppercase_but_preserves_mixed_case() {
+        use crate::sql_schema_differ::SqlSchemaDifferFlavour;
+        let flavour = super::KingbaseOracleSchemaDifferFlavour;
+        for (namespace, physical, configured, expected) in [
+            (None, "users", "USERS", true),
+            (Some("app"), "users", "APP.USERS", true),
+            (Some("app"), "users", "app.users", true),
+            (Some("app"), "MyExtTable", "APP.MyExtTable", true),
+            (Some("app"), "MyExtTable", "APP.MYEXTTABLE", false),
+            (Some("app"), "users", "other.USERS", false),
+        ] {
+            assert_eq!(
+                flavour.contains_table(&[configured.into()], namespace, physical),
+                expected,
+                "{configured}"
+            );
+        }
+    }
+
     #[test]
     fn unsupported_numeric_defaults_require_known_physical_number_metadata() {
         use psl::datamodel_connector::NativeTypeInstance;
@@ -527,6 +567,23 @@ mod tests {
         ] {
             assert!(oracle_type_change(previous, next).is_some(), "{previous:?} / {next:?}");
         }
+    }
+
+    #[test]
+    fn omitted_fixed_character_lengths_are_one_for_cast_safety() {
+        use KingbaseOracleType::*;
+        for (short, long) in [(Char(None), Char(Some(20))), (NChar(None), NChar(Some(20)))] {
+            assert_eq!(oracle_type_change(long, short), Some(ColumnTypeChange::RiskyCast));
+            assert_eq!(oracle_type_change(short, long), Some(ColumnTypeChange::SafeCast));
+        }
+        for (fixed, varying) in [(Char(None), VarChar2(Some(20))), (NChar(None), NVarChar2(Some(20)))] {
+            assert_eq!(oracle_type_change(fixed, varying), Some(ColumnTypeChange::SafeCast));
+            assert_eq!(oracle_type_change(varying, fixed), Some(ColumnTypeChange::RiskyCast));
+        }
+        assert_eq!(
+            oracle_type_change(VarChar2(Some(20)), VarChar2(None)),
+            Some(ColumnTypeChange::SafeCast)
+        );
     }
 
     #[test]

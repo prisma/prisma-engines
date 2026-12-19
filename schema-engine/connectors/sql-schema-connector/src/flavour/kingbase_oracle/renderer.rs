@@ -330,9 +330,10 @@ fn render_oracle_alter_enum(alter: &AlterEnum, schemas: MigrationPair<&SqlSchema
     // migration is submitted as one script, so defaults in existing/new columns
     // must instead use a replacement type whose labels are immediately usable.
     let default_needs_new_value = schemas.next.walk_table_columns().any(|column| {
-        column
-            .column_type_family_as_enum()
-            .is_some_and(|enm| enm.id == enums.next.id)
+        !alter.external_tables.next.contains(&column.table().id)
+            && column
+                .column_type_family_as_enum()
+                .is_some_and(|enm| enm.id == enums.next.id)
             && column.default().is_some_and(|default| match default.kind() {
                 DefaultKind::Value(PrismaValue::Enum(value) | PrismaValue::String(value)) => {
                     alter.created_variants.contains(value)
@@ -349,9 +350,44 @@ fn render_oracle_alter_enum(alter: &AlterEnum, schemas: MigrationPair<&SqlSchema
             .map(|value| format!("ALTER TYPE {old_name} ADD VALUE {}", Quoted::OracleString(value)))
             .collect();
     }
-    let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let new_local = format!("_prisma_enum_new_{suffix}");
-    let old_local = format!("_prisma_enum_old_{suffix}");
+    // A fixed hash makes repeated diffs identical. Probe the known type names
+    // as well: a deterministic name must not collide with a user enum or UDT.
+    let hash = std::iter::once(enums.previous.namespace().unwrap_or_default())
+        .chain(std::iter::once(enums.previous.name()))
+        .chain(enums.previous.values())
+        .chain(std::iter::once("->"))
+        .chain(enums.next.values())
+        .flat_map(|part| part.bytes().chain([0xff]))
+        .fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+    let mut collision = 0_u32;
+    let (new_local, old_local) = loop {
+        let suffix = if collision == 0 {
+            format!("{hash:016x}")
+        } else {
+            format!("{hash:016x}_{collision}")
+        };
+        let new_local = format!("_prisma_enum_new_{suffix}");
+        let old_local = format!("_prisma_enum_old_{suffix}");
+        let occupied = [schemas.previous, schemas.next].into_iter().any(|schema| {
+            schema
+                .enum_walkers()
+                .any(|enm| enm.name() == new_local || enm.name() == old_local)
+                || schema
+                    .table_walkers()
+                    .any(|table| table.name() == new_local || table.name() == old_local)
+                || schema
+                    .view_walkers()
+                    .any(|view| view.name() == new_local || view.name() == old_local)
+                || schema.get_user_defined_type(&new_local).is_some()
+                || schema.get_user_defined_type(&old_local).is_some()
+        });
+        if !occupied {
+            break (new_local, old_local);
+        }
+        collision += 1;
+    };
     let new_name = quoted_name(enums.next.explicit_namespace(), new_local.as_str()).to_string();
     let retired_name = quoted_name(enums.previous.explicit_namespace(), old_local.as_str()).to_string();
     let mut sql = vec![
@@ -363,6 +399,7 @@ fn render_oracle_alter_enum(alter: &AlterEnum, schemas: MigrationPair<&SqlSchema
     let affected_fks: Vec<_> = schemas
         .previous
         .walk_foreign_keys()
+        .filter(|fk| !alter.external_tables.previous.contains(&fk.table().id))
         .filter(|fk| {
             fk.constrained_columns().chain(fk.referenced_columns()).any(|column| {
                 column
@@ -375,7 +412,12 @@ fn render_oracle_alter_enum(alter: &AlterEnum, schemas: MigrationPair<&SqlSchema
     for fk in &affected_fks {
         sql.push(renderer.render_drop_foreign_key(None, *fk));
     }
-    for (previous, _) in &alter.previous_usages_as_default {
+    for (previous, _) in alter.previous_usages_as_default.iter().filter(|(previous, _)| {
+        !alter
+            .external_tables
+            .previous
+            .contains(&schemas.previous.walk(*previous).table().id)
+    }) {
         let column = schemas.previous.walk(*previous);
         sql.push(format!(
             "ALTER TABLE {} MODIFY {} DEFAULT NULL",
@@ -385,9 +427,10 @@ fn render_oracle_alter_enum(alter: &AlterEnum, schemas: MigrationPair<&SqlSchema
     }
     // Only existing columns that survive this migration can be converted here.
     for column in schemas.previous.walk_table_columns().filter(|column| {
-        column
-            .column_type_family_as_enum()
-            .is_some_and(|enm| enm.id == enums.previous.id)
+        !alter.external_tables.previous.contains(&column.table().id)
+            && column
+                .column_type_family_as_enum()
+                .is_some_and(|enm| enm.id == enums.previous.id)
     }) {
         let table = column.table();
         let survives = schemas
@@ -424,7 +467,12 @@ fn render_oracle_alter_enum(alter: &AlterEnum, schemas: MigrationPair<&SqlSchema
         Quoted::OracleIdentifier(enums.next.name())
     ));
     sql.push(format!("DROP TYPE {retired_name}"));
-    for (previous, next) in &alter.previous_usages_as_default {
+    for (previous, next) in alter.previous_usages_as_default.iter().filter(|(previous, _)| {
+        !alter
+            .external_tables
+            .previous
+            .contains(&schemas.previous.walk(*previous).table().id)
+    }) {
         if let Some(next) = next.and_then(|id| schemas.next.walk(id).default()) {
             let column = schemas.previous.walk(*previous);
             sql.push(format!(
@@ -763,10 +811,18 @@ fn owning_constraint_name(index: IndexWalker<'_>) -> &str {
 
 pub(super) fn sequence_name(table_name: &str, column_name: &str) -> String {
     let name = format!("{table_name}_{column_name}_seq");
-    if name.len() <= 63 && name == name.to_lowercase() {
+    let ambiguous_boundary = table_name.contains('_') || column_name.contains('_');
+    if !ambiguous_boundary && name.len() <= 63 && name == name.to_lowercase() {
         return name;
     }
-    let hash = name.bytes().fold(0xcbf29ce484222325_u64, |state, byte| {
+    let input = if ambiguous_boundary {
+        // The separator is not legal inside an identifier, so sale_item.id
+        // cannot hash to the same input as sale.item_id.
+        format!("{table_name}\0{column_name}")
+    } else {
+        name.clone()
+    };
+    let hash = input.bytes().fold(0xcbf29ce484222325_u64, |state, byte| {
         (state ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     });
     let mut prefix = name.to_lowercase();
@@ -800,6 +856,103 @@ fn render_own_sequence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_sequence_names_preserve_component_boundaries() {
+        let a = sequence_name("sale_item", "id");
+        let b = sequence_name("sale", "item_id");
+        assert_ne!(a, b);
+        assert_eq!(a, sequence_name("sale_item", "id"));
+        assert_eq!(sequence_name("sale", "id"), "sale_id_seq");
+        for (table, column) in [
+            ("长".repeat(50), "列".repeat(30)),
+            ("MixedCase".into(), "field".into()),
+            ("x".repeat(63), "id".into()),
+        ] {
+            let name = sequence_name(&table, &column);
+            assert!(name.len() <= 63, "{name}");
+            assert_eq!(name, name.to_lowercase());
+        }
+    }
+
+    #[test]
+    fn enum_replacement_names_are_stable_and_avoid_existing_types() {
+        let mut previous = SqlSchema::default();
+        let ns = previous.push_namespace("public".into());
+        let id = previous.push_enum(ns, "State".into(), None);
+        previous.push_enum_variant(id, "A".into());
+        previous.push_enum_variant(id, "B".into());
+        let mut next = SqlSchema::default();
+        let next_ns = next.push_namespace("public".into());
+        let next_id = next.push_enum(next_ns, "State".into(), None);
+        next.push_enum_variant(next_id, "A".into());
+        let alter = AlterEnum {
+            external_tables: Default::default(),
+            id: MigrationPair::new(id, next_id),
+            created_variants: vec![],
+            dropped_variants: vec!["B".into()],
+            previous_usages_as_default: vec![],
+        };
+        let render = |previous: &SqlSchema, next: &SqlSchema| {
+            KingbaseOracleRenderer.render_alter_enum(&alter, MigrationPair::new(previous, next))
+        };
+        let first = render(&previous, &next);
+        assert_eq!(first, render(&previous, &next));
+        let name = first[1]
+            .split('"')
+            .find(|part| part.starts_with("_prisma_enum_new_"))
+            .unwrap();
+        assert!(name.starts_with("_prisma_enum_new_"), "{name}");
+        previous.push_enum(ns, name.into(), None);
+        let second = render(&previous, &next);
+        assert_ne!(first[1], second[1]);
+        assert_eq!(second, render(&previous, &next));
+        assert!(second[1].contains(&format!("{name}_1")), "{second:?}");
+        let row_type = second[1]
+            .split('"')
+            .find(|part| part.starts_with("_prisma_enum_new_"))
+            .unwrap();
+        next.push_table(row_type.into(), next_ns, None);
+        let third = render(&previous, &next);
+        assert_ne!(second[1], third[1]);
+        assert_eq!(third, render(&previous, &next));
+    }
+
+    #[test]
+    fn enum_replacement_excludes_external_tables_present_or_absent_in_target() {
+        use psl::parser_database::NoExtensionTypes;
+        use schema_connector::{SchemaDialect, SchemaFilter};
+        let dialect = crate::SqlSchemaDialect::kingbase_oracle();
+        let calculate = |body: &str| {
+            dialect
+                .schema_from_datamodel(
+                    vec![(
+                        "schema.prisma".into(),
+                        format!("datasource db {{\n provider = \"kingbase-oracle\"\n}}\n{body}").into(),
+                    )],
+                    Some("public"),
+                    &NoExtensionTypes,
+                )
+                .unwrap()
+        };
+        let managed = "model Managed {\n id Int @id\n state Status @unique\n}";
+        let external = "model ext_audit {\n id Int @id\n state Status @default(A)\n}";
+        let before = format!("enum Status {{\n A\n B\n}}\n{managed}\n{external}");
+        let filter = SchemaFilter {
+            external_tables: vec!["public.ext_audit".into()],
+            external_enums: vec![],
+        };
+        for external in [external, ""] {
+            let after = format!("enum Status {{\n A\n}}\n{managed}\n{external}");
+            let migration = dialect.diff(calculate(&before), calculate(&after), &filter);
+            let script = dialect.render_script(&migration, &Default::default()).unwrap();
+            assert!(
+                script.contains("ALTER TABLE \"Managed\" ALTER COLUMN \"state\""),
+                "{script}"
+            );
+            assert!(!script.contains("ext_audit"), "{script}");
+        }
+    }
 
     #[test]
     fn native_integer_widening_preserves_identity_and_number_mappings() {
@@ -979,6 +1132,7 @@ ALTER TABLE "Child" MODIFY ("code" NOT NULL);
         next.push_enum_variant(old, "new1".into());
         next.push_enum_variant(old, "new2".into());
         let alter = AlterEnum {
+            external_tables: Default::default(),
             id: MigrationPair::new(old, old),
             created_variants: vec!["new1".into(), "new2".into()],
             dropped_variants: vec![],

@@ -263,6 +263,7 @@ impl SqlSchemaConnector {
                     }
                 }
                 SqlMigrationStep::AlterEnum(AlterEnum {
+                    external_tables: _,
                     id,
                     created_variants: _,
                     dropped_variants,

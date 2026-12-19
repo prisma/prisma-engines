@@ -276,8 +276,7 @@ impl SqlConnector for KingbaseMysqlConnector {
                         .await
                         .map_err(|err| err.into_shadow_db_creation_error())?;
 
-                    let mut shadow_database_url = params.raw_url.clone();
-                    shadow_database_url.set_path(&format!("/{shadow_database_name}"));
+                    let shadow_database_url = database_url(&params.raw_url, &shadow_database_name);
                     let shadow_params = ConnectorParams::new(
                         shadow_database_url.to_string(),
                         params.connector_params.preview_features,
@@ -381,15 +380,26 @@ async fn apply_migrations_and_describe(
     connector.describe_schema(namespaces).await
 }
 
+// Changing the path must also change the effective connection target: an
+// inherited `dbname` query parameter would otherwise connect to the original DB.
+fn database_url(url: &Url, database_name: &str) -> Url {
+    let mut database_url = url.clone();
+    database_url.set_path(&format!("/{database_name}"));
+    database_url
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(url.query_pairs().filter(|(key, _)| key != "dbname"));
+    database_url
+}
+
 fn maintenance_url(url: &Url, database_name: &str) -> Url {
-    let mut maintenance_url = url.clone();
     let maintenance_database = if database_name.eq_ignore_ascii_case("test") {
         "template1"
     } else {
         "test"
     };
-    maintenance_url.set_path(&format!("/{maintenance_database}"));
-    let query = url
+    let mut maintenance_url = database_url(url, maintenance_database);
+    let query = maintenance_url
         .query_pairs()
         .filter(|(key, _)| key != "schema")
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
@@ -420,5 +430,53 @@ where
                 .await?;
             with_connection(state, f).await
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derived_database_url_cannot_keep_a_database_override() {
+        let original = Url::parse(
+            "kingbase-mysql://user:password@localhost/app?dbname=first&schema=tenant&db%6eame=last&connect_timeout=7",
+        )
+        .unwrap();
+        let shadow = database_url(&original, "prisma_migrate_shadow_db_probe");
+        let parsed = KingbaseMysqlUrl::new(shadow.clone()).unwrap();
+        assert_eq!(parsed.dbname(), Some("prisma_migrate_shadow_db_probe"));
+        assert_eq!(parsed.schema(), Some("tenant"));
+        assert!(!shadow.query_pairs().any(|(key, _)| key == "dbname"));
+        assert!(
+            shadow
+                .query_pairs()
+                .any(|(key, value)| key == "connect_timeout" && value == "7")
+        );
+        assert_eq!(KingbaseMysqlUrl::new(original).unwrap().dbname(), Some("last"));
+    }
+
+    #[test]
+    fn maintenance_url_uses_the_effective_database_name() {
+        for (suffix, expected) in [
+            ("/app?dbname=test", "template1"),
+            ("/test?dbname=app", "test"),
+            ("/te%73t", "template1"),
+            ("/ignored?dbname=te%73t", "template1"),
+            ("/my%20db", "test"),
+        ] {
+            let mut original = Url::parse(&format!("kingbase-mysql://localhost{suffix}")).unwrap();
+            original.query_pairs_mut().append_pair("schema", "tenant");
+            original.query_pairs_mut().append_pair("sslmode", "disable");
+            let parsed = KingbaseMysqlUrl::new(original.clone()).unwrap();
+            let admin = maintenance_url(&original, parsed.dbname().unwrap());
+            assert_eq!(KingbaseMysqlUrl::new(admin.clone()).unwrap().dbname(), Some(expected));
+            assert!(!admin.query_pairs().any(|(key, _)| key == "dbname" || key == "schema"));
+            assert!(
+                admin
+                    .query_pairs()
+                    .any(|(key, value)| key == "sslmode" && value == "disable")
+            );
+        }
     }
 }
