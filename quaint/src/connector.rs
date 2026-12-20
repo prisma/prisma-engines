@@ -63,9 +63,9 @@ pub(crate) mod kingbase_mysql;
 #[cfg(feature = "kingbase-mysql-native")]
 pub use kingbase_mysql::*;
 
-#[cfg(feature = "kingbase-oracle-native")]
+#[cfg(feature = "kingbase-oracle")]
 pub(crate) mod kingbase_oracle;
-#[cfg(feature = "kingbase-oracle-native")]
+#[cfg(feature = "kingbase-oracle")]
 pub use kingbase_oracle::*;
 
 #[cfg(feature = "sqlite")]

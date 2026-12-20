@@ -48,12 +48,17 @@ impl JsBaseQueryable {
     }
 
     /// visit a quaint query AST according to the provider of the JS connector
-    fn visit_quaint_query<'a>(&self, q: QuaintQuery<'a>) -> quaint::Result<(String, Vec<quaint::Value<'a>>)> {
-        match self.provider {
+    fn visit_quaint_query<'a>(
+        provider: AdapterProvider,
+        q: QuaintQuery<'a>,
+    ) -> quaint::Result<(String, Vec<quaint::Value<'a>>)> {
+        match provider {
             #[cfg(feature = "mysql")]
             AdapterProvider::Mysql => visitor::Mysql::build(q),
             #[cfg(feature = "postgresql")]
             AdapterProvider::Postgres => visitor::Postgres::build(q),
+            #[cfg(feature = "kingbase-oracle")]
+            AdapterProvider::KingbaseOracle => visitor::KingbaseOracle::build(q),
             #[cfg(feature = "sqlite")]
             AdapterProvider::Sqlite => visitor::Sqlite::build(q),
             #[cfg(feature = "mssql")]
@@ -67,6 +72,8 @@ impl JsBaseQueryable {
         let args_converter = match self.provider {
             #[cfg(feature = "postgresql")]
             AdapterProvider::Postgres => conversion::postgres::value_to_js_arg,
+            #[cfg(feature = "kingbase-oracle")]
+            AdapterProvider::KingbaseOracle => conversion::postgres::value_to_js_arg,
             #[cfg(feature = "sqlite")]
             AdapterProvider::Sqlite => conversion::sqlite::value_to_js_arg,
             #[cfg(feature = "mysql")]
@@ -92,7 +99,7 @@ impl JsBaseQueryable {
 #[async_trait]
 impl QuaintQueryable for JsBaseQueryable {
     async fn query(&self, q: QuaintQuery<'_>) -> quaint::Result<ResultSet> {
-        let (sql, params) = self.visit_quaint_query(q)?;
+        let (sql, params) = Self::visit_quaint_query(self.provider, q)?;
         self.query_raw(&sql, &params).await
     }
 
@@ -112,7 +119,7 @@ impl QuaintQueryable for JsBaseQueryable {
     }
 
     async fn execute(&self, q: QuaintQuery<'_>) -> quaint::Result<u64> {
-        let (sql, params) = self.visit_quaint_query(q)?;
+        let (sql, params) = Self::visit_quaint_query(self.provider, q)?;
         self.execute_raw(&sql, &params).await
     }
 
@@ -143,6 +150,8 @@ impl QuaintQueryable for JsBaseQueryable {
             AdapterProvider::Mysql => visitor::Mysql::version_expr(),
             #[cfg(feature = "postgresql")]
             AdapterProvider::Postgres => visitor::Postgres::version_expr(),
+            #[cfg(feature = "kingbase-oracle")]
+            AdapterProvider::KingbaseOracle => visitor::KingbaseOracle::version_expr(),
             #[cfg(feature = "sqlite")]
             AdapterProvider::Sqlite => visitor::Sqlite::version_expr(),
             #[cfg(feature = "mssql")]
@@ -177,6 +186,8 @@ impl QuaintQueryable for JsBaseQueryable {
             AdapterProvider::Mysql => true,
             #[cfg(feature = "postgresql")]
             AdapterProvider::Postgres => false,
+            #[cfg(feature = "kingbase-oracle")]
+            AdapterProvider::KingbaseOracle => false,
             #[cfg(feature = "sqlite")]
             AdapterProvider::Sqlite => false,
             #[cfg(feature = "mssql")]
@@ -419,5 +430,23 @@ impl super::wasm::FromJsValue for JsQueryable {
             inner: JsBaseQueryable::new(common_proxy),
             driver_proxy,
         })
+    }
+}
+
+#[cfg(all(test, feature = "kingbase-oracle"))]
+mod kingbase_oracle_tests {
+    use super::{AdapterProvider, JsBaseQueryable};
+    use quaint::{Value, ast::Select};
+
+    #[test]
+    fn pagination_uses_oracle_syntax_and_parameter_order() {
+        let query = Select::from_table("users").column("id").limit(5).offset(2);
+        let (sql, params) = JsBaseQueryable::visit_quaint_query(AdapterProvider::KingbaseOracle, query.into()).unwrap();
+
+        assert_eq!(
+            sql,
+            r#"SELECT "id" FROM "users" OFFSET $1 ROWS FETCH NEXT $2 ROWS ONLY"#
+        );
+        assert_eq!(params, vec![Value::int64(2), Value::int64(5)]);
     }
 }

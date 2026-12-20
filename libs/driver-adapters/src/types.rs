@@ -41,6 +41,8 @@ impl JsConnectionInfo {
             AdapterProvider::Mysql => None,
             #[cfg(feature = "postgresql")]
             AdapterProvider::Postgres => Some(quaint::connector::DEFAULT_POSTGRES_SCHEMA),
+            #[cfg(feature = "kingbase-oracle")]
+            AdapterProvider::KingbaseOracle => Some(quaint::connector::DEFAULT_KINGBASE_ORACLE_SCHEMA),
             #[cfg(feature = "sqlite")]
             AdapterProvider::Sqlite => Some(quaint::connector::DEFAULT_SQLITE_DATABASE),
             #[cfg(feature = "mssql")]
@@ -247,4 +249,26 @@ pub struct TransactionOptions {
     /// Whether or not to run a phantom query (i.e., a query that only influences Prisma event logs, but not the database itself)
     /// before opening a transaction, committing, or rollbacking.
     pub use_phantom_query: bool,
+}
+
+#[cfg(all(test, feature = "kingbase-oracle"))]
+mod kingbase_oracle_tests {
+    use super::{AdapterProvider, JsConnectionInfo, SqlFamily};
+
+    #[test]
+    fn connection_info_keeps_oracle_family_and_schema() {
+        for (schema_name, expected_schema) in [(None, "public"), (Some("custom_schema"), "custom_schema")] {
+            let info = JsConnectionInfo {
+                schema_name: schema_name.map(ToOwned::to_owned),
+                max_bind_values: Some(32766),
+                supports_relation_joins: true,
+            }
+            .into_external_connection_info(&AdapterProvider::KingbaseOracle);
+
+            assert_eq!(info.sql_family, SqlFamily::KingbaseOracle);
+            assert_eq!(info.schema_name.as_deref(), Some(expected_schema));
+            assert_eq!(info.max_bind_values, Some(32766));
+            assert!(info.supports_relation_joins);
+        }
+    }
 }

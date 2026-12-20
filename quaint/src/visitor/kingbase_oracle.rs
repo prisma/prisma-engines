@@ -22,6 +22,11 @@ pub struct KingbaseOracle<'a> {
 }
 
 impl<'a> KingbaseOracle<'a> {
+    /// Expression that evaluates to the current KingbaseES server version.
+    pub const fn version_expr() -> &'static str {
+        "version()"
+    }
+
     fn unsupported(feature: &'static str) -> Error {
         Error::builder(ErrorKind::QueryInvalidInput(format!(
             "Kingbase Oracle does not support {feature} queries."
