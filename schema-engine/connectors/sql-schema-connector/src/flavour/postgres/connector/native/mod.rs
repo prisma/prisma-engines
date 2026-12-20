@@ -293,16 +293,31 @@ fn cannot_run_in_transaction(stmt: &str) -> bool {
 
     let word = |idx: usize| words.get(idx).map(String::as_str);
 
-    // `CONCURRENTLY` is only a keyword right after the object kind (`CREATE INDEX CONCURRENTLY`,
-    // `REFRESH MATERIALIZED VIEW CONCURRENTLY`, ...) or at the end of `DETACH PARTITION p CONCURRENTLY`;
-    // anywhere else it is an identifier or an alias.
+    // `CONCURRENTLY` is only a keyword at its place in the command syntax; anywhere else it is an
+    // identifier or an alias, so each command checks the exact position.
     let concurrently = words.iter().enumerate().any(|(idx, w)| {
         w == "CONCURRENTLY"
-            && matches!(word(0), Some("CREATE" | "DROP" | "REINDEX" | "REFRESH" | "ALTER"))
-            && (matches!(
-                idx.checked_sub(1).and_then(word),
-                Some("INDEX" | "VIEW" | "TABLE" | "SCHEMA" | "DATABASE" | "SYSTEM")
-            ) || words.iter().any(|w| w == "DETACH"))
+            && match word(0) {
+                // CREATE [UNIQUE] INDEX CONCURRENTLY
+                Some("CREATE") => {
+                    (idx == 2 && word(1) == Some("INDEX"))
+                        || (idx == 3 && word(1) == Some("UNIQUE") && word(2) == Some("INDEX"))
+                }
+                // DROP INDEX CONCURRENTLY
+                Some("DROP") => idx == 2 && word(1) == Some("INDEX"),
+                // REINDEX [(options)] { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } CONCURRENTLY
+                Some("REINDEX") => matches!(
+                    idx.checked_sub(1).and_then(word),
+                    Some("INDEX" | "TABLE" | "SCHEMA" | "DATABASE" | "SYSTEM")
+                ),
+                // REFRESH MATERIALIZED VIEW CONCURRENTLY
+                Some("REFRESH") => idx == 3 && word(1) == Some("MATERIALIZED") && word(2) == Some("VIEW"),
+                // ALTER TABLE t DETACH PARTITION p CONCURRENTLY
+                Some("ALTER") => {
+                    (0..idx).any(|d| word(d) == Some("DETACH") && word(d + 1) == Some("PARTITION") && idx > d + 1)
+                }
+                _ => false,
+            }
     });
 
     concurrently
@@ -613,6 +628,18 @@ mod tests {
         assert!(cannot_run_in_transaction("REINDEX (VERBOSE) INDEX CONCURRENTLY i;"));
         assert!(cannot_run_in_transaction(
             "ALTER TABLE a DETACH PARTITION p CONCURRENTLY;"
+        ));
+        assert!(cannot_run_in_transaction(
+            "CREATE UNIQUE INDEX CONCURRENTLY i ON a(id);"
+        ));
+        assert!(!cannot_run_in_transaction(
+            "CREATE TABLE detach AS SELECT 1 AS concurrently;"
+        ));
+        assert!(!cannot_run_in_transaction(
+            "CREATE VIEW v AS SELECT 1 AS view, 2 AS concurrently;"
+        ));
+        assert!(!cannot_run_in_transaction(
+            "CREATE TABLE t AS SELECT 1 AS index concurrently;"
         ));
     }
 
