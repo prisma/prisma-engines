@@ -152,11 +152,11 @@ impl Connection {
         let client = self.0.client();
 
         let mut stmt_offset = 0;
-        // We split the script into statements rather than submitting it all at once.
-        // The reason is that the Postgres simple protocol automatically wraps the script
-        // in a transaction, which is sometimes undesirable (e.g. when the script contains
-        // statements that cannot be run inside a transaction like `CREATE INDEX CONCURRENTLY`).
-        for stmt in split_script_into_statements(script) {
+        // The Postgres simple protocol wraps everything it receives in one query in a transaction,
+        // so a migration is applied all or nothing as long as it goes out in one piece. Only the
+        // statements that cannot run inside a transaction (e.g. `CREATE INDEX CONCURRENTLY`) are
+        // sent on their own, and the statements between them are sent together.
+        for stmt in split_script_into_segments(script) {
             match client.simple_query(stmt).await {
                 Ok(_) => stmt_offset += stmt.len(),
                 Err(err) => {
@@ -165,7 +165,7 @@ impl Connection {
                     {
                         let position = if let Some(&ErrorPosition::Original(position)) = db_error.position() {
                             // Adjust the error position to be relative to the start of the script.
-                            let position = stmt_offset + position as usize;
+                            let position = stmt_offset + char_position_to_byte_position(stmt, position as usize);
                             let mut previous_lines = [""; 5];
                             let mut byte_index = 0;
                             let mut error_position = String::new();
@@ -235,6 +235,98 @@ impl Connection {
     pub async fn close(self) {
         self.0.close().await
     }
+}
+
+/// Splits a SQL script into the pieces that are sent to Postgres as one query each: every statement
+/// that cannot run inside a transaction on its own, and the runs of other statements between them.
+/// A script without such statements stays in one piece, so it is applied atomically.
+fn split_script_into_segments(script: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut run_start = None;
+    let mut offset = 0;
+
+    for stmt in split_script_into_statements(script) {
+        if cannot_run_in_transaction(stmt) {
+            if let Some(start) = run_start.take() {
+                segments.push(&script[start..offset]);
+            }
+            segments.push(stmt);
+        } else if run_start.is_none() {
+            run_start = Some(offset);
+        }
+        offset += stmt.len();
+    }
+
+    if let Some(start) = run_start {
+        segments.push(&script[start..offset]);
+    }
+
+    segments
+}
+
+/// Postgres reports error positions as 1-based character counts into the query it received; the
+/// error formatter counts bytes. Converts the former into the latter (still 1-based).
+fn char_position_to_byte_position(query: &str, position: usize) -> usize {
+    query
+        .char_indices()
+        .nth(position.saturating_sub(1))
+        .map_or(query.len(), |(idx, _)| idx)
+        + 1
+}
+
+/// Whether Postgres refuses to run the statement inside a transaction block.
+fn cannot_run_in_transaction(stmt: &str) -> bool {
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, stmt).tokenize() else {
+        return false;
+    };
+
+    let words: Vec<String> = tokens
+        .iter()
+        .filter_map(|token| match token {
+            Token::Word(word) if word.quote_style.is_none() => Some(word.value.to_ascii_uppercase()),
+            _ => None,
+        })
+        .collect();
+
+    let word = |idx: usize| words.get(idx).map(String::as_str);
+
+    // `CONCURRENTLY` is only a keyword at its place in the command syntax; anywhere else it is an
+    // identifier or an alias, so each command checks the exact position.
+    let concurrently = words.iter().enumerate().any(|(idx, w)| {
+        w == "CONCURRENTLY"
+            && match word(0) {
+                // CREATE [UNIQUE] INDEX CONCURRENTLY
+                Some("CREATE") => {
+                    (idx == 2 && word(1) == Some("INDEX"))
+                        || (idx == 3 && word(1) == Some("UNIQUE") && word(2) == Some("INDEX"))
+                }
+                // DROP INDEX CONCURRENTLY
+                Some("DROP") => idx == 2 && word(1) == Some("INDEX"),
+                // REINDEX [(options)] { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } CONCURRENTLY
+                Some("REINDEX") => matches!(
+                    idx.checked_sub(1).and_then(word),
+                    Some("INDEX" | "TABLE" | "SCHEMA" | "DATABASE" | "SYSTEM")
+                ),
+                // REFRESH MATERIALIZED VIEW CONCURRENTLY
+                Some("REFRESH") => idx == 3 && word(1) == Some("MATERIALIZED") && word(2) == Some("VIEW"),
+                // ALTER TABLE t DETACH PARTITION p CONCURRENTLY
+                Some("ALTER") => {
+                    (0..idx).any(|d| word(d) == Some("DETACH") && word(d + 1) == Some("PARTITION") && idx > d + 1)
+                }
+                _ => false,
+            }
+    });
+
+    concurrently
+        || word(0) == Some("VACUUM")
+        // `CALL` can run a procedure that commits, which fails inside the transaction of a grouped query.
+        || word(0) == Some("CALL")
+        || (word(0) == Some("DISCARD") && word(1) == Some("ALL"))
+        || (matches!(word(0), Some("CREATE" | "DROP")) && matches!(word(1), Some("DATABASE" | "TABLESPACE")))
+        || (word(0) == Some("ALTER") && word(1) == Some("SYSTEM"))
 }
 
 /// Splits a SQL script into individual statements using sqlparser.
@@ -485,6 +577,71 @@ fn strip_schema_param_from_url(url: &mut Url) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_script_into_segments_keeps_a_plain_script_in_one_piece() {
+        let script = "CREATE TABLE a (id INT);\nINSERT INTO a VALUES (1);\nSELECT 1/0;";
+        assert_eq!(split_script_into_segments(script), vec![script]);
+    }
+
+    #[test]
+    fn split_script_into_segments_isolates_concurrent_statements() {
+        let script = "CREATE TABLE a (id INT);\nINSERT INTO a VALUES (1);\nCREATE INDEX CONCURRENTLY i ON a(id);\nDROP TABLE b;\nDROP TABLE c;";
+        assert_eq!(
+            split_script_into_segments(script),
+            vec![
+                "CREATE TABLE a (id INT);\nINSERT INTO a VALUES (1);",
+                "\nCREATE INDEX CONCURRENTLY i ON a(id);",
+                "\nDROP TABLE b;\nDROP TABLE c;",
+            ]
+        );
+    }
+
+    #[test]
+    fn split_script_into_segments_covers_the_whole_script() {
+        let script = "VACUUM a;\nCREATE TABLE b (id INT);\nREINDEX INDEX CONCURRENTLY i;\nCREATE TABLE c (id INT)";
+        assert_eq!(split_script_into_segments(script).concat(), script);
+    }
+
+    #[test]
+    fn char_position_to_byte_position_counts_multibyte_characters() {
+        assert_eq!(char_position_to_byte_position("SELECT missing;", 8), 8);
+        // 'é' takes two bytes, so character 4 starts at byte 5 (1-based).
+        assert_eq!(char_position_to_byte_position("ééé x", 4), 7);
+        assert_eq!(char_position_to_byte_position("é", 99), 3);
+    }
+
+    #[test]
+    fn cannot_run_in_transaction_ignores_strings_and_comments() {
+        assert!(cannot_run_in_transaction("CREATE INDEX CONCURRENTLY i ON a(id);"));
+        assert!(cannot_run_in_transaction("-- note\nvacuum a;"));
+        assert!(cannot_run_in_transaction("ALTER SYSTEM SET work_mem = '64MB';"));
+        assert!(!cannot_run_in_transaction("INSERT INTO a VALUES ('CONCURRENTLY');"));
+        assert!(!cannot_run_in_transaction("-- CONCURRENTLY\nCREATE TABLE a (id INT);"));
+        assert!(!cannot_run_in_transaction("CREATE TABLE \"VACUUM\" (id INT);"));
+        assert!(!cannot_run_in_transaction("SELECT 1 AS concurrently;"));
+        assert!(!cannot_run_in_transaction("DISCARD PLANS;"));
+        assert!(cannot_run_in_transaction("DISCARD ALL;"));
+        assert!(cannot_run_in_transaction("CALL p();"));
+        assert!(cannot_run_in_transaction("REFRESH MATERIALIZED VIEW CONCURRENTLY v;"));
+        assert!(cannot_run_in_transaction("DROP INDEX CONCURRENTLY IF EXISTS i;"));
+        assert!(cannot_run_in_transaction("REINDEX (VERBOSE) INDEX CONCURRENTLY i;"));
+        assert!(cannot_run_in_transaction(
+            "ALTER TABLE a DETACH PARTITION p CONCURRENTLY;"
+        ));
+        assert!(cannot_run_in_transaction(
+            "CREATE UNIQUE INDEX CONCURRENTLY i ON a(id);"
+        ));
+        assert!(!cannot_run_in_transaction(
+            "CREATE TABLE detach AS SELECT 1 AS concurrently;"
+        ));
+        assert!(!cannot_run_in_transaction(
+            "CREATE VIEW v AS SELECT 1 AS view, 2 AS concurrently;"
+        ));
+        assert!(!cannot_run_in_transaction(
+            "CREATE TABLE t AS SELECT 1 AS index concurrently;"
+        ));
+    }
 
     #[test]
     fn split_script_into_statements_single_statement() {

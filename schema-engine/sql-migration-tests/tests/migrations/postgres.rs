@@ -1088,6 +1088,59 @@ fn default_schema_not_included_when_dropping_items(api: TestApi) {
     expected_migration.assert_eq(&migration);
 }
 
+#[test_connector(tags(Postgres), exclude(CockroachDb))]
+fn postgres_migration_is_applied_atomically(api: TestApi) {
+    let migrations_directory = api.create_migrations_directory();
+
+    // The temporary table only exists inside the transaction that created it, and the last
+    // statement fails: nothing of the migration may stay in the database.
+    let migration = r#"
+        CREATE TABLE "probe_a" (id INTEGER);
+        CREATE TEMP TABLE "probe_tmp" ON COMMIT DROP AS SELECT 1 AS x;
+        INSERT INTO "probe_a" SELECT x FROM "probe_tmp";
+        SELECT 1/0;
+    "#;
+
+    api.create_migration("01init", "", &migrations_directory)
+        .draft(true)
+        .send_sync()
+        .modify_migration(|contents| {
+            contents.clear();
+            contents.push_str(migration);
+        });
+
+    api.apply_migrations(&migrations_directory).send_unwrap_err();
+
+    api.assert_schema().assert_has_no_table("probe_a");
+}
+
+#[test_connector(tags(Postgres), exclude(CockroachDb))]
+fn postgres_statements_around_create_index_concurrently_are_applied_atomically(api: TestApi) {
+    let migrations_directory = api.create_migrations_directory();
+
+    let migration = r#"
+        CREATE TABLE "probe_a" (id INTEGER);
+        CREATE INDEX CONCURRENTLY "probe_a_id_idx" ON "probe_a"(id);
+        CREATE TABLE "probe_b" (id INTEGER);
+        SELECT 1/0;
+    "#;
+
+    api.create_migration("01init", "", &migrations_directory)
+        .draft(true)
+        .send_sync()
+        .modify_migration(|contents| {
+            contents.clear();
+            contents.push_str(migration);
+        });
+
+    api.apply_migrations(&migrations_directory).send_unwrap_err();
+
+    // The concurrent index statement is committed on its own, the run after it is rolled back.
+    api.assert_schema()
+        .assert_has_table("probe_a")
+        .assert_has_no_table("probe_b");
+}
+
 #[test_connector(tags(Postgres))]
 fn postgres_create_index_concurrently_works(api: TestApi) {
     let dm = "";
