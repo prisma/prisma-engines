@@ -207,15 +207,21 @@ impl Connection {
 
         tracing::debug!("Truncating {:?}", file_path);
 
-        std::fs::File::create(file_path).map_err(|io_error| {
+        let truncate_result = std::fs::File::create(file_path).map_err(|io_error| {
             ConnectorError::from_source(
                 io_error,
                 "Failed to truncate sqlite file. Please check that you have write permissions on the directory.",
             )
-        })?;
+        });
 
+        // Restore WAL even when truncation fails, so the database is not left in
+        // DELETE mode without the caller knowing it changed.
         if was_wal {
-            self.raw_cmd("PRAGMA main.journal_mode=WAL").await?;
+            let restore_result = self.raw_cmd("PRAGMA main.journal_mode=WAL").await;
+            truncate_result?;
+            restore_result?;
+        } else {
+            truncate_result?;
         }
 
         super::acquire_lock(self).await
