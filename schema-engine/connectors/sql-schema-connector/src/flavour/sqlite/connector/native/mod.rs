@@ -189,14 +189,40 @@ impl Connection {
         self.raw_cmd("PRAGMA main.locking_mode=NORMAL").await?;
         self.raw_cmd("PRAGMA main.quick_check").await?;
 
+        // Truncating the file from outside SQLite is only safe in rollback journal
+        // mode. In WAL mode the connection keeps using its cached WAL index and the
+        // old WAL frames, which corrupts the database once they are checkpointed into
+        // the emptied file. Leaving WAL checkpoints it and removes the -wal/-shm files.
+        let was_wal = self
+            .query_raw("PRAGMA main.journal_mode", &[])
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|row| row.get("journal_mode").and_then(|value| value.to_string()))
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("wal"));
+
+        if was_wal {
+            self.raw_cmd("PRAGMA main.journal_mode=DELETE").await?;
+        }
+
         tracing::debug!("Truncating {:?}", file_path);
 
-        std::fs::File::create(file_path).map_err(|io_error| {
+        let truncate_result = std::fs::File::create(file_path).map_err(|io_error| {
             ConnectorError::from_source(
                 io_error,
                 "Failed to truncate sqlite file. Please check that you have write permissions on the directory.",
             )
-        })?;
+        });
+
+        // Restore WAL even when truncation fails, so the database is not left in
+        // DELETE mode without the caller knowing it changed.
+        if was_wal {
+            let restore_result = self.raw_cmd("PRAGMA main.journal_mode=WAL").await;
+            truncate_result?;
+            restore_result?;
+        } else {
+            truncate_result?;
+        }
 
         super::acquire_lock(self).await
     }
@@ -348,5 +374,64 @@ impl ToColumnTypeExt for &SqliteColumn {
             "DATETIME" => ColumnType::DateTime,
             _ => ColumnType::Unknown,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("prisma-sqlite-reset-{name}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn reset_keeps_wal_database_valid_with_uncheckpointed_wal() {
+        let dir = test_dir("wal");
+        let source = dir.join("source.db");
+
+        {
+            let conn = rusqlite::Connection::open(&source).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE Item (id INTEGER PRIMARY KEY, body TEXT);
+                 INSERT INTO Item (body) VALUES ('x');",
+            )
+            .unwrap();
+
+            // Copy the database with its -wal file still uncheckpointed, the state left
+            // behind when a process is killed without closing its connection.
+            std::fs::copy(&source, dir.join("test.db")).unwrap();
+            std::fs::copy(dir.join("source.db-wal"), dir.join("test.db-wal")).unwrap();
+        }
+
+        let file_path = dir.join("test.db");
+        let url = format!(
+            "file:{}",
+            file_path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")
+        );
+        let params = Params::new(ConnectorParams::new(url, Default::default(), None)).unwrap();
+        let connection = Connection::new(&params).unwrap();
+
+        connection.reset(&params).await.unwrap();
+
+        let check = rusqlite::Connection::open(&file_path).unwrap();
+        let integrity: String = check.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
+        assert_eq!(integrity, "ok");
+        let tables: i64 = check
+            .query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(tables, 0);
+        let journal_mode: String = check.query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
+        assert_eq!(journal_mode.to_lowercase(), "wal");
     }
 }
