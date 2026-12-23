@@ -21,7 +21,7 @@ use crate::{
     visitor::KingbaseMysql as KingbaseMysqlVisitor,
 };
 use async_trait::async_trait;
-use futures::{Future, StreamExt, future::FutureExt};
+use futures::{Future, future::FutureExt};
 use kingbase_tokio_postgres::{
     Config,
     config::{ChannelBinding, LoadBalanceHosts, SslMode, SslNegotiation, TargetSessionAttrs},
@@ -408,10 +408,9 @@ impl KingbaseMysql {
         self.check_bind_variables_len(params)?;
         let converted_params = conversion::conv_params(params)?;
         let statement = self.prepare_statement(sql, params, types).await?;
-        let mut rows = Box::pin(
-            self.perform_io(self.client.query_raw(&statement, converted_params))
-                .await?,
-        );
+        let rows = self
+            .perform_io(self.client.query(&statement, &converted_params))
+            .await?;
 
         let names = statement
             .columns()
@@ -425,11 +424,7 @@ impl KingbaseMysql {
             .collect::<Vec<_>>();
         let mut result = ResultSet::new(names, types, Vec::new());
 
-        while let Some(row) = rows.next().await {
-            let row = match row {
-                Ok(row) => row,
-                Err(error) => return Err(self.map_driver_error(error).await),
-            };
+        for row in rows {
             result.rows.push(row.get_result_row()?);
         }
 
@@ -496,6 +491,71 @@ fn make_tls_connector(ssl_params: &SslParams) -> crate::Result<MakeTlsConnector>
 mod tests {
     use super::*;
     use crate::{connector::Queryable, single::Quaint, tests::test_api::kingbase_mysql::CONN_STR};
+
+    #[tokio::test]
+    async fn issue_29_socket_timeout_covers_result_rows() {
+        let mut url = url::Url::parse(CONN_STR.as_str()).unwrap();
+        url.query_pairs_mut().append_pair("socket_timeout", "1");
+        let connection = KingbaseMysql::new(KingbaseMysqlUrl::new(url).unwrap()).await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            connection.query_raw("SELECT i AS value, REPEAT('x', 8192) AS padding, pg_sleep(CASE WHEN i = 128 THEN 2 ELSE 0 END)::TEXT AS delay FROM generate_series(1, 128) AS i", &[]),
+        )
+        .await
+        .expect("query result collection exceeded the socket timeout guard");
+        let Err(error) = result else {
+            panic!("query returned rows instead of honoring socket_timeout");
+        };
+        assert!(matches!(error.kind(), ErrorKind::SocketTimeout), "{error:?}");
+        connection.close().await;
+    }
+
+    #[tokio::test]
+    async fn issue_29_disconnect_during_result_read_marks_connection_unhealthy() {
+        let url = KingbaseMysqlUrl::new(url::Url::parse(CONN_STR.as_str()).unwrap()).unwrap();
+        let connection = KingbaseMysql::new(url).await.unwrap();
+        let observer = Quaint::new(CONN_STR.as_str()).await.unwrap();
+        let pid = connection
+            .query_raw("SELECT pg_backend_pid() AS pid", &[])
+            .await
+            .unwrap();
+        let pid = pid.first().unwrap()[0].as_i32().unwrap();
+        let query = connection.query_raw("SELECT i AS value, REPEAT('x', 8192) AS padding, pg_sleep(CASE WHEN i = 128 THEN 10 ELSE 0 END)::TEXT AS delay FROM generate_series(1, 128) AS i /* issue_29_result_read */", &[]);
+        let interrupt = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let active = observer
+                        .query_raw(
+                            &format!(
+                                "SELECT query, wait_event FROM sys_stat_activity WHERE pid = {pid} AND state = 'active'"
+                            ),
+                            &[],
+                        )
+                        .await
+                        .unwrap();
+                    if active.first().is_some_and(|row| {
+                        row[0].as_str().is_some_and(|sql| sql.contains("issue_29_result_read"))
+                            && row[1]
+                                .as_str()
+                                .is_some_and(|event| event.to_ascii_lowercase().contains("sleep"))
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the test query did not start executing");
+            // Drop only this test connection's transport after execution starts.
+            connection.handle.abort();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(7), async { tokio::join!(query, interrupt) })
+            .await
+            .expect("disconnect did not unblock result collection");
+        let error = result.unwrap_err();
+        assert!(error.is_closed(), "{error:?}");
+        assert!(!connection.is_healthy(), "closed query connection was left healthy");
+    }
 
     #[tokio::test]
     async fn r3_tinyint_parameters_reject_overflow_without_inserting_rows() {

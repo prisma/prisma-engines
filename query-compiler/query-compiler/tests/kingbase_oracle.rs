@@ -299,3 +299,61 @@ fn nested_relation_json_selects_linking_fields_once() {
         assert!(rendered.contains("TO_CLOB("), "{rendered}");
     }
 }
+
+#[test]
+fn native_conflict_writes_compile_with_oracle_returning() {
+    let schema = psl::validate_without_extensions(
+        r#"
+        datasource db {
+          provider = "kingbase-oracle"
+        }
+        model Item {
+          id Int @id
+          name String
+        }
+        "#
+        .into(),
+    );
+    assert!(!schema.diagnostics.has_errors(), "{:?}", schema.diagnostics);
+    let query_schema = Arc::new(schema::build(Arc::new(schema), true));
+    let info = ConnectionInfo::External(ExternalConnectionInfo::new(
+        SqlFamily::KingbaseOracle,
+        Some("public".to_owned()),
+        None,
+        false,
+    ));
+    for (action, arguments, selection, returning) in [
+        (
+            "upsertOne",
+            serde_json::json!({"where":{"id":1},"create":{"id":1,"name":"created"},"update":{"name":"updated"}}),
+            serde_json::json!({"id":true,"name":true}),
+            true,
+        ),
+        (
+            "createMany",
+            serde_json::json!({"data":[{"id":1,"name":"created"}],"skipDuplicates":true}),
+            serde_json::json!({"count":true}),
+            false,
+        ),
+        (
+            "createManyAndReturn",
+            serde_json::json!({"data":[{"id":1,"name":"created"}],"skipDuplicates":true}),
+            serde_json::json!({"id":true,"name":true}),
+            true,
+        ),
+    ] {
+        let request = serde_json::json!({
+            "modelName":"Item", "action":action,
+            "query":{"arguments":arguments,"selection":selection}
+        });
+        let request = RequestBody::try_from_str(&request.to_string(), EngineProtocol::Json).unwrap();
+        let QueryDocument::Single(operation) = request.into_doc(&query_schema).unwrap() else {
+            panic!("expected a single operation")
+        };
+        let plan = query_compiler::compile(&query_schema, operation, &info).unwrap();
+        let rendered = serde_json::to_string(&plan).unwrap();
+        assert!(rendered.contains("ON CONFLICT"), "{action}: {rendered}");
+        assert_eq!(rendered.contains("RETURNING"), returning, "{action}: {rendered}");
+        assert!(!rendered.contains("MERGE INTO"), "{action}: {rendered}");
+    }
+}

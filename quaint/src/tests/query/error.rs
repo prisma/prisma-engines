@@ -512,10 +512,10 @@ async fn kingbase_oracle_unsupported_ast_features_are_rejected(api: &mut dyn Tes
     let update = Update::table("items").set("id", 2);
     let err = api
         .conn()
-        .execute(upsert.on_conflict(OnConflict::Update(update, vec!["id".into()])).into())
+        .execute(upsert.on_conflict(OnConflict::Update(update, vec![])).into())
         .await
-        .expect_err("Kingbase Oracle must reject a MERGE upsert that updates its conflict constraint");
-    assert!(err.to_string().contains("updating a conflict constraint"));
+        .expect_err("Kingbase Oracle must reject a native upsert without a conflict target");
+    assert!(err.to_string().contains("at least one conflict constraint"));
 
     let err = api
         .conn()

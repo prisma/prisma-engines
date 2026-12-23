@@ -38,6 +38,8 @@ pub const CAPABILITIES: ConnectorCapabilities = make_bitflags!(ConnectorCapabili
     AutoIncrementAllowedOnNonId |
     RelationFieldsInArbitraryOrder |
     CreateMany |
+    CreateSkipDuplicates |
+    NativeUpsert |
     InsertReturning |
     UpdateReturning |
     DeleteReturning |
