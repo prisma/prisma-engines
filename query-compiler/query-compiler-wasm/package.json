@@ -5,7 +5,7 @@
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/lifeng5210/prisma-engines.git",
+    "url": "https://github.com/king-db/prisma-engines-kingbase.git",
     "directory": "query-compiler/query-compiler-wasm"
   }
 }

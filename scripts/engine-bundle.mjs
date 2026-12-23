@@ -205,7 +205,7 @@ if (action !== 'verify') {
           license: 'Apache-2.0',
           repository: {
             type: 'git',
-            url: 'https://github.com/lifeng5210/prisma-engines.git',
+            url: 'https://github.com/king-db/prisma-engines-kingbase.git',
           },
           prisma: { enginesVersion: commit, wasmBuildProfile: profile },
           exports: {

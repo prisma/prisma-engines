@@ -9,13 +9,13 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/lifeng5210/prisma-engines.git",
+    "url": "https://github.com/king-db/prisma-engines-kingbase.git",
     "directory": "prisma-schema-wasm"
   },
   "author": "lifeng5210",
   "license": "Apache-2.0",
-  "homepage": "https://github.com/lifeng5210/prisma-engines",
+  "homepage": "https://github.com/king-db/prisma-engines-kingbase",
   "bugs": {
-    "url": "https://github.com/lifeng5210/prisma-engines/issues"
+    "url": "https://github.com/king-db/prisma-engines-kingbase/issues"
   }
 }
