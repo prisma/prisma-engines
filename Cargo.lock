@@ -2342,7 +2342,7 @@ dependencies = [
 [[package]]
 name = "kingbase-native-tls"
 version = "0.1.0"
-source = "git+https://github.com/eunseok328/rust-kingbase?rev=df39f017a870045b27114cd0461cef1f977ea35a#df39f017a870045b27114cd0461cef1f977ea35a"
+source = "git+https://github.com/king-db/rust-kingbase?rev=8df50aa6465d15f0d1007d2a97b9cf5fb724f26f#8df50aa6465d15f0d1007d2a97b9cf5fb724f26f"
 dependencies = [
  "native-tls",
  "tokio",
@@ -2353,7 +2353,7 @@ dependencies = [
 [[package]]
 name = "kingbase-protocol"
 version = "0.1.0"
-source = "git+https://github.com/eunseok328/rust-kingbase?rev=df39f017a870045b27114cd0461cef1f977ea35a#df39f017a870045b27114cd0461cef1f977ea35a"
+source = "git+https://github.com/king-db/rust-kingbase?rev=8df50aa6465d15f0d1007d2a97b9cf5fb724f26f#8df50aa6465d15f0d1007d2a97b9cf5fb724f26f"
 dependencies = [
  "base64 0.22.1",
  "byteorder",
@@ -2370,7 +2370,7 @@ dependencies = [
 [[package]]
 name = "kingbase-types"
 version = "0.1.0"
-source = "git+https://github.com/eunseok328/rust-kingbase?rev=df39f017a870045b27114cd0461cef1f977ea35a#df39f017a870045b27114cd0461cef1f977ea35a"
+source = "git+https://github.com/king-db/rust-kingbase?rev=8df50aa6465d15f0d1007d2a97b9cf5fb724f26f#8df50aa6465d15f0d1007d2a97b9cf5fb724f26f"
 dependencies = [
  "bigdecimal 0.4.10",
  "bit-vec",
@@ -5717,7 +5717,7 @@ dependencies = [
 [[package]]
 name = "tokio-kingbase"
 version = "0.1.0"
-source = "git+https://github.com/eunseok328/rust-kingbase?rev=df39f017a870045b27114cd0461cef1f977ea35a#df39f017a870045b27114cd0461cef1f977ea35a"
+source = "git+https://github.com/king-db/rust-kingbase?rev=8df50aa6465d15f0d1007d2a97b9cf5fb724f26f#8df50aa6465d15f0d1007d2a97b9cf5fb724f26f"
 dependencies = [
  "async-trait",
  "byteorder",
