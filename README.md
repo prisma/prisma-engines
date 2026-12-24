@@ -1,4 +1,118 @@
-# Prisma Engines
+# Prisma Engines — KingbaseES
+
+本仓库为 Prisma Engines 提供金仓 KingbaseES 适配，包含模型校验、查询计划编译、迁移与表结构反查。应用安装和使用示例见配套的 [Prisma ORM Kingbase 仓库](https://github.com/king-db/prisma-orm-kingbase/tree/7.10.0_kingbase)。
+
+| 数据库模式      | Prisma provider   | 已验证环境      |
+| --------------- | ----------------- | --------------- |
+| MySQL 兼容模式  | `kingbase-mysql`  | R3 V009R003C018 |
+| Oracle 兼容模式 | `kingbase-oracle` | R2 V009R002C016 |
+
+## 适配范围
+
+- PSL：模型校验、原生类型和连接器能力声明。
+- SQL 构建与渲染：查询 AST、方言、参数和结果类型处理。
+- Query Compiler：将 Prisma 查询编译为查询计划，由框架的 TypeScript 查询解释器和驱动适配器执行。
+- 原生 Schema Engine：表结构反查、迁移 SQL 生成和执行。
+
+Prisma 7 的连接 URL 在框架项目的 `prisma.config.ts` 中配置，`schema.prisma` 的 datasource 中只指定 provider 等模型配置。直接调用原生 Schema Engine 时，通过 `--datasource` JSON 参数传入 `url` 和可选的 `shadowDatabaseUrl`。
+
+## 获取源码与本地构建
+
+```sh
+git clone --branch 7.10.0_kingbase https://github.com/king-db/prisma-engines-kingbase.git
+cd prisma-engines-kingbase
+```
+
+本节及后续命令均在仓库根目录执行，使用 Bash。构建所需工具如下：
+
+| 用途                       | 前提                                                                            |
+| -------------------------- | ------------------------------------------------------------------------------- |
+| Rust 构建和测试            | Rustup，以及仓库 `rust-toolchain.toml` 指定的工具链和目标                       |
+| Linux 原生构建             | C/C++ 编译工具、OpenSSL 开发库、`pkg-config`                                    |
+| Windows 原生构建           | MSVC 工具链；运行 Bash 脚本还需相应命令行环境                                   |
+| Wasm 打包、校验和 npm 发布 | Node.js 22、npm、Git、Bash、`make`、`jq`、`tar`、`gzip`、`curl` 和 GNU coreutils（含 `numfmt`） |
+| Wasm 绑定生成              | 与 `Cargo.lock` 中 `wasm-bindgen` 版本匹配的 `wasm-bindgen-cli`                 |
+| release Wasm 优化          | 支持 `--gsi` 和 `--gufa-optimizing` 的 Binaryen `wasm-opt`                      |
+
+构建本机平台的原生 Schema Engine：
+
+```sh
+cargo build --release --locked -p schema-engine-cli
+```
+
+Linux/macOS 产物为 `target/release/schema-engine`，Windows 产物为 `target/release/schema-engine.exe`。Linux 已安装系统 OpenSSL 时，可在同一终端执行 `export OPENSSL_NO_VENDOR=1`，让后续构建和测试使用系统库。
+
+Wasm 发布脚本会检查优化工具。Linux x86_64 上如果现有 `wasm-opt` 不兼容，会通过 `curl` 下载 Binaryen 124 到 `target/tools` 缓存。也可通过 `WASM_OPT=/绝对路径/wasm-opt` 指定工具；其他平台需自行安装兼容版本。
+
+## Wasm 打包和 npm 发布
+
+本仓库对外发布一个 npm 包 `@prisma-kb/engine-bundle`：
+
+| 产物                      | 包内入口或分发方式                                         |
+| ------------------------- | ---------------------------------------------------------- |
+| Schema 解析、校验和格式化 | `@prisma-kb/engine-bundle/prisma-schema-wasm`              |
+| 查询计划编译              | `@prisma-kb/engine-bundle/query-compiler-wasm/<provider>/` |
+
+Schema 模块使用 CommonJS，查询编译器使用 ESM。每个 provider 均包含 fast 和 small 两套 JS、类型声明及 Wasm，加载时使用同一套构建文件。应用安装配套的 `prisma-kb` 框架包，Wasm 包由框架维护者作为构建依赖使用。
+
+原生 Schema Engine 单独按平台构建，由维护者手动打包并上传到框架使用的引擎镜像；统一 npm 包仅包含上表中的 Wasm 组件。
+
+### 设置发布版本
+
+在同一终端设置本次版本，将占位内容替换为尚未发布的新版本号：
+
+```sh
+export ENGINE_BUNDLE_VERSION="<待发布的新版本号>"
+```
+
+后续命令都使用这个变量。npm 已发布的版本号不能重复发布；`latest` 是发布标签，不会自动生成新版本号。不要直接沿用脚本中的历史默认版本。
+
+### 本地打包和校验
+
+```sh
+make pack-engine-bundle
+make verify-engine-bundle
+```
+
+打包会构建 Schema Wasm、七个 provider 的 fast/small Query Compiler，并检查模型解析和查询计划编译。校验命令还会在临时项目中安装本地包，检查包入口和 Wasm 文件。产物位于 `target/engine-bundle/prisma-kb-engine-bundle-<版本>.tgz`。
+
+默认使用 release 构建。开发验证可设置 `WASM_BUILD_PROFILE=dev`，正式分发使用 release。包内通过 `prisma.enginesVersion` 和 `prisma.wasmBuildProfile` 记录源码提交和构建配置。
+
+### 发布
+
+登录具有 `@prisma-kb/engine-bundle` 发布权限的 npm 账号。需要先模拟发布时执行：
+
+```sh
+NPM_DIST_TAG=latest make publish-engine-bundle-dryrun
+```
+
+正式发布执行：
+
+```sh
+NPM_DIST_TAG=latest make publish-engine-bundle
+```
+
+正式发布命令已包含构建、校验和 npm 发布，前面的打包、校验及模拟发布命令用于独立检查，不要求发布前逐条重复执行。
+
+### 与框架配套更新
+
+1. 从已提交的目标源码修订构建所需平台的原生 Schema Engine，手动打包上传，并确认框架使用的镜像文件可下载。
+2. 从配套源码构建并发布新版本 `@prisma-kb/engine-bundle`。
+3. 在框架仓库更新 Wasm 构建依赖和原生引擎修订，核对实际产物对应的源码。
+4. 构建并回归验证框架，再发布 `prisma-kb`。
+
+只提交引擎源码不会自动更新已发布 npm 包中的 Wasm，也不会自动更换框架使用的引擎版本。
+
+## 兼容性说明
+
+全文检索接受金仓原生 `tsquery` 表达式。MySQL 兼容模式使用 `simple` 配置并支持 Prisma 管理的 `@@fulltext` 索引；Oracle 兼容模式使用数据库默认配置，不提供 `@@fulltext`。类型转换、聚合和溢出行为遵循数据库原生规则。
+
+KES 迁移和反查使用原生 Schema Engine。`schema-engine/schema-engine-wasm` 是上游的另一个实验模块，不是当前 KES 迁移使用的 Wasm 入口。
+
+下方保留上游开发文档供参考；KES 的构建和发布流程以上述说明为准。
+
+<details>
+<summary>上游 Prisma Engines 开发文档（英文）</summary>
 
 [![Schema Engine + sql_schema_describer](https://github.com/prisma/prisma-engines/actions/workflows/test-schema-engine.yml/badge.svg)](https://github.com/prisma/prisma-engines/actions/workflows/test-schema-engine.yml)
 [![Cargo docs](https://github.com/prisma/prisma-engines/actions/workflows/on-push-to-main.yml/badge.svg)](https://github.com/prisma/prisma-engines/actions/workflows/on-push-to-main.yml)
@@ -313,3 +427,5 @@ git push --set-upstream origin integration/sql-nested-transactions --force
 ## Security
 
 If you have a security issue to report, please contact us at [security@prisma.io](mailto:security@prisma.io?subject=[GitHub]%20Prisma%202%20Security%20Report%20Engines)
+
+</details>

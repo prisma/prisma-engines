@@ -4,6 +4,8 @@
 //! This crate contains constants and utilities that are useful for writing tests across the
 //! engines.
 
+mod kingbase_mysql;
+mod kingbase_oracle;
 pub mod mssql;
 pub mod mysql;
 pub mod postgres;
@@ -26,6 +28,58 @@ pub use tags::{Tags, tags_from_comma_separated_list};
 pub use test_api_args::{DatasourceBlock, TestApiArgs};
 
 type AnyError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+// Both modes drop and recreate the selected fixture. Honor the same isolation
+// prefix so parallel runs cannot overwrite each other's databases.
+fn kingbase_test_database_name(name: &str) -> Result<String, AnyError> {
+    let prefix = std::env::var("TEST_KINGBASE_DATABASE_PREFIX").unwrap_or_default();
+    if prefix.len() > 16 || !prefix.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+        return Err(
+            "TEST_KINGBASE_DATABASE_PREFIX must contain at most 16 ASCII letters, digits or underscores".into(),
+        );
+    }
+    let mut name = format!("{prefix}{name}");
+    name.truncate(name.floor_char_boundary(63));
+    Ok(name)
+}
+
+/// Isolate both the test session and its maintenance connection from any
+/// database override in TEST_DATABASE_URL. Keep the test schema off the admin session.
+fn kingbase_test_urls(base: &url::Url, name: &str) -> (url::Url, url::Url) {
+    let mut test = base.clone();
+    test.set_path(name);
+    test.query_pairs_mut()
+        .clear()
+        .extend_pairs(base.query_pairs().filter(|(key, _)| key != "dbname"));
+
+    let mut admin = test.clone();
+    admin.set_path(if name.eq_ignore_ascii_case("test") {
+        "template1"
+    } else {
+        "test"
+    });
+    admin
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(test.query_pairs().filter(|(key, _)| key != "schema"));
+    (test, admin)
+}
+
+#[test]
+fn kingbase_test_connections_ignore_inherited_database_names() {
+    for scheme in ["kingbase-mysql", "kingbase-oracle"] {
+        let base = url::Url::parse(&format!(
+            "{scheme}://localhost/ignored?dbname=app&db%6eame=other&schema=tenant&port=54321"
+        ))
+        .unwrap();
+        let (test, admin) = kingbase_test_urls(&base, "fixture");
+        assert_eq!(test.path(), "/fixture");
+        assert_eq!(test.query(), Some("schema=tenant&port=54321"));
+        assert_eq!(admin.path(), "/test");
+        assert_eq!(admin.query(), Some("port=54321"));
+        assert_eq!(kingbase_test_urls(&base, "test").1.path(), "/template1");
+    }
+}
 
 #[macro_export]
 macro_rules! only {
@@ -78,6 +132,7 @@ pub fn should_skip_test(
     capabilities: BitFlags<Capabilities>,
 ) -> bool {
     let db = test_api_args::db_under_test();
+
     if !capabilities.is_empty() && !db.capabilities.contains(capabilities) {
         println!("Test skipped");
         return true;
