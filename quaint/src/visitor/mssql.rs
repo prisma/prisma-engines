@@ -303,6 +303,12 @@ impl<'a> Visitor<'a> for Mssql<'a> {
 
                 Ok(())
             }),
+            // The same applies to CHAR. Casting to the length of the column would truncate longer values into false
+            // matches, so we use the longest VARCHAR that still allows the index to be used.
+            Some(("CHAR", _)) => self.surround_with("CAST(", " AS VARCHAR(8000))", |this| {
+                this.add_parameter(value);
+                this.parameter_substitution()
+            }),
             _ => {
                 self.add_parameter(value);
                 self.parameter_substitution()
@@ -1959,5 +1965,29 @@ mod tests {
             "SELECT [User].*, [Toto].* FROM [User] LEFT JOIN [Post] AS [p] ON [p].[userId] = [User].[id], [Toto]",
             sql
         );
+    }
+
+    #[test]
+    fn char_values_are_cast_to_varchar() {
+        let value =
+            Value::text("abc").with_native_column_type(Some(("Char", Some(crate::ast::TypeDataLength::Constant(22)))));
+        let query = Select::from_table("Item").so_that("id".equals(value.clone()));
+        let (sql, params) = Mssql::build(query).unwrap();
+
+        assert_eq!(
+            "SELECT [Item].* FROM [Item] WHERE [id] = CAST(@P1 AS VARCHAR(8000))",
+            sql
+        );
+        assert_eq!(vec![value], params);
+    }
+
+    #[test]
+    fn nchar_values_are_not_cast() {
+        let value =
+            Value::text("abc").with_native_column_type(Some(("NChar", Some(crate::ast::TypeDataLength::Constant(22)))));
+        let query = Select::from_table("Item").so_that("id".equals(value));
+        let (sql, _) = Mssql::build(query).unwrap();
+
+        assert_eq!("SELECT [Item].* FROM [Item] WHERE [id] = @P1", sql);
     }
 }

@@ -103,6 +103,41 @@ mod mssql_string {
         Ok(())
     }
 
+    fn schema_char() -> String {
+        let schema = indoc! {
+            r#"
+            model Parent {
+                #id(id, String, @id, @test.Char(10))
+            }"#
+        };
+
+        schema.to_owned()
+    }
+
+    // Regression test for https://github.com/prisma/orm/issues/31605
+    #[connector_test(schema(schema_char))]
+    async fn native_char(mut runner: Runner) -> TestResult<()> {
+        create_row(&runner, r#"{ id: "0123456789" }"#).await?;
+
+        // Ensure the value is casted to avoid implicit coercion of the column
+        runner.clear_logs().await;
+        insta::assert_snapshot!(
+          run_query!(&runner, r#"{ findManyParent(where: { id: "0123456789" }) { id } }"#),
+          @r###"{"data":{"findManyParent":[{"id":"0123456789"}]}}"###
+        );
+        assert!(runner.get_logs().await.iter().any(|log| {
+            log.contains("WHERE [mssql_string_native_char].[Parent].[id] = CAST(@P1 AS VARCHAR(8000))")
+        }));
+
+        // Ensure a value longer than the column is not truncated into a match
+        insta::assert_snapshot!(
+          run_query!(&runner, r#"{ findManyParent(where: { id: "0123456789X" }) { id } }"#),
+          @r###"{"data":{"findManyParent":[]}}"###
+        );
+
+        Ok(())
+    }
+
     async fn create_row(runner: &Runner, data: &str) -> TestResult<()> {
         runner
             .query(format!("mutation {{ createOneParent(data: {data}) {{ id }} }}"))
