@@ -43,7 +43,7 @@ jobs:
       - name: Build Linux x64 Schema Engine
         run: |
           # Refresh the embedded revision when Rust build outputs are cached.
-          cargo clean -p schema-engine-cli
+          cargo clean --release -p schema-engine-cli
           cargo build --release --locked -p schema-engine-cli
 
       - name: Verify and package engine
