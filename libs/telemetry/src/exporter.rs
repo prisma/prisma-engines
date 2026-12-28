@@ -244,15 +244,15 @@ impl Collector for Exporter {
     type AttributeFilter = InternalAttributesFilter;
 
     fn add_span(&self, trace: RequestId, span: CollectedSpan) {
-        self.tx
-            .send(Message::AddSpan(trace, span))
-            .expect("capturer task panicked");
+        // The capturer task can already be gone during shutdown; there is no
+        // trace left to collect then, so a closed channel must not panic.
+        _ = self.tx.send(Message::AddSpan(trace, span));
     }
 
     fn add_event(&self, trace: RequestId, event: CollectedEvent) {
-        self.tx
-            .send(Message::AddEvent(trace, event))
-            .expect("capturer task panicked");
+        // The capturer task can already be gone during shutdown; there is no
+        // trace left to collect then, so a closed channel must not panic.
+        _ = self.tx.send(Message::AddEvent(trace, event));
     }
 }
 
@@ -375,6 +375,34 @@ mod tests {
           ],
         )
         "#);
+    }
+
+    #[test]
+    fn test_add_span_and_event_ignore_closed_capturer() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        let exporter = Exporter { tx };
+        let request_id = RequestId::next();
+        let span = CollectedSpan {
+            id: SpanId::try_from(1).unwrap(),
+            parent_id: None,
+            name: "test_span".into(),
+            start_time: SystemTime::UNIX_EPOCH,
+            duration: Duration::from_secs(1),
+            kind: SpanKind::Internal,
+            attributes: HashMap::new(),
+            links: Vec::new(),
+        };
+        let event = CollectedEvent {
+            span_id: span.id,
+            target: "test_event",
+            level: LogLevel::Info,
+            timestamp: SystemTime::UNIX_EPOCH,
+            attributes: HashMap::new(),
+        };
+
+        exporter.add_span(request_id, span);
+        exporter.add_event(request_id, event);
     }
 
     #[tokio::test]
