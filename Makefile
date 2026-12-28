@@ -475,3 +475,16 @@ ensure-prisma-present:
 ## OpenTelemetry
 otel:
 	docker compose up --remove-orphans -d otel
+
+.PHONY: pack-engine-bundle verify-engine-bundle publish-engine-bundle-dryrun publish-engine-bundle
+pack-engine-bundle:
+	node scripts/engine-bundle.mjs pack
+
+verify-engine-bundle:
+	node scripts/engine-bundle.mjs verify
+
+publish-engine-bundle-dryrun:
+	node scripts/engine-bundle.mjs dry-run
+
+publish-engine-bundle:
+	node scripts/engine-bundle.mjs publish

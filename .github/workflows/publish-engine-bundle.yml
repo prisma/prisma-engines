@@ -1,0 +1,57 @@
+name: Publish Kingbase engine bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      packageVersion:
+        required: true
+        description: Unified npm version
+        default: 7.10.0-kb.7
+      npmDistTag:
+        required: true
+        description: npm dist-tag
+        default: latest
+      dryRun:
+        description: Build, verify and simulate publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency: publish-kingbase-engine-bundle
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/workflows/include/rust-wasm-setup
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          registry-url: https://registry.npmjs.org
+      - run: npm install -g npm@^11.5
+      - name: Build, verify and simulate publishing
+        run: make publish-engine-bundle-dryrun
+        env:
+          ENGINE_BUNDLE_VERSION: ${{ inputs.packageVersion }}
+          NPM_DIST_TAG: ${{ inputs.npmDistTag }}
+          WASM_BUILD_PROFILE: release
+      - name: Publish verified package
+        if: ${{ !inputs.dryRun }}
+        run: |
+          files=(target/engine-bundle/prisma-kb-engine-bundle-*.tgz)
+          test "${#files[@]}" -eq 1
+          npm publish "${files[0]}" --access public --tag "$NPM_DIST_TAG"
+        env:
+          NPM_DIST_TAG: ${{ inputs.npmDistTag }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_PROVENANCE: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prisma-kb-engine-bundle
+          path: target/engine-bundle/*.tgz
+          if-no-files-found: error

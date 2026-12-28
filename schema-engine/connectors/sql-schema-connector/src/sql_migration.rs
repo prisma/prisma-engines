@@ -630,6 +630,8 @@ pub(crate) enum ColumnTypeChange {
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct AlterEnum {
+    /// Tables excluded from migration management, for renderers that walk enum dependencies.
+    pub external_tables: MigrationPair<Vec<TableId>>,
     pub id: MigrationPair<EnumId>,
     pub created_variants: Vec<String>,
     pub dropped_variants: Vec<String>,

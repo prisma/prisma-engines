@@ -12,6 +12,11 @@ pub(crate) trait SqlSchemaCalculatorFlavour {
         None
     }
 
+    /// Literal defaults omitted from DDL must not appear as physical defaults in a diff.
+    fn supports_literal_default(&self, _family: &ColumnTypeFamily) -> bool {
+        true
+    }
+
     fn column_default_value_for_autoincrement(&self) -> Option<sql::DefaultValue> {
         None
     }

@@ -98,14 +98,14 @@ optimize() {
     case "$WASM_BUILD_PROFILE" in
         release)
             # In release mode, we want to strip the debug symbols.
-            wasm-opt "${WASM_OPT_ARGS[@]}" \
+            "$WASM_OPT" "${WASM_OPT_ARGS[@]}" \
                 "--strip-debug" \
                 "$OUT_FILE" \
                 -o "$OUT_FILE"
             ;;
         profiling)
             # In profiling mode, we want to keep the debug symbols.
-            wasm-opt "${WASM_OPT_ARGS[@]}" \
+            "$WASM_OPT" "${WASM_OPT_ARGS[@]}" \
                 "--debuginfo" \
                 "${OUT_FILE}" \
                 -o "${OUT_FILE}"
@@ -134,9 +134,16 @@ report_size() {
 
 echo "Building query-compiler-wasm using $WASM_BUILD_PROFILE profile"
 
+if [[ "$WASM_BUILD_PROFILE" == "release" || "$WASM_BUILD_PROFILE" == "profiling" ]]; then
+    WASM_OPT="$(bash "$REPO_ROOT/scripts/ensure-wasm-opt.sh")"
+    "$WASM_OPT" --version
+fi
+
 build "postgresql"
 build "sqlite"
 build "mysql"
+build "kingbase-mysql"
+build "kingbase-oracle"
 build "sqlserver" "mssql"
 build "cockroachdb"
 
@@ -145,5 +152,7 @@ jq '.version=$version' --arg version "$OUT_VERSION" package.json > "$OUT_JSON"
 report_size "postgresql"
 report_size "sqlite"
 report_size "mysql"
+report_size "kingbase-mysql"
+report_size "kingbase-oracle"
 report_size "sqlserver"
 report_size "cockroachdb"

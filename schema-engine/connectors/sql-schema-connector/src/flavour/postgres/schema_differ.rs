@@ -94,6 +94,7 @@ impl SqlSchemaDifferFlavour for PostgresSchemaDifferFlavour {
     fn push_enum_steps(&self, steps: &mut Vec<SqlMigrationStep>, db: &DifferDatabase<'_>) {
         for enum_differ in db.enum_pairs() {
             let mut alter_enum = AlterEnum {
+                external_tables: Default::default(),
                 id: enum_differ.enums.map(|e| e.id),
                 created_variants: enum_differ.created_values().map(String::from).collect(),
                 dropped_variants: enum_differ.dropped_values().map(String::from).collect(),

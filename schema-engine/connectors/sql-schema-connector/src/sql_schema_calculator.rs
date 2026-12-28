@@ -623,6 +623,7 @@ fn push_column_for_builtin_scalar_type(
             } else {
                 match v.value() {
                     ast::Expression::Function(_, _, _) => ColumnDefault::PrismaGenerated,
+                    _ if !ctx.flavour.supports_literal_default(&family) => ColumnDefault::PrismaGenerated,
                     constant => ColumnDefault::Available(sql::DefaultValue::new(sql::DefaultKind::Value(
                         constant_expression_to_sql_default(constant, scalar_type),
                     ))),

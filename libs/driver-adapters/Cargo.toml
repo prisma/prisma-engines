@@ -4,10 +4,11 @@ version = "0.1.0"
 edition.workspace = true
 
 [features]
-default = ["mysql", "sqlite", "postgresql", "mssql"]
+default = ["mysql", "sqlite", "postgresql", "kingbase-oracle", "mssql"]
 mysql = ["quaint/mysql"]
 sqlite = ["quaint/sqlite"]
 postgresql = ["quaint/postgresql"]
+kingbase-oracle = ["quaint/kingbase-oracle", "postgresql"]
 mssql = ["quaint/mssql"]
 
 [lints]

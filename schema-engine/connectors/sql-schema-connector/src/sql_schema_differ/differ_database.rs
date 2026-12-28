@@ -325,7 +325,7 @@ impl<'a> DifferDatabase<'a> {
         })
     }
 
-    fn is_table_external(&self, table: &TableWalker<'_>) -> bool {
+    pub(crate) fn is_table_external(&self, table: &TableWalker<'_>) -> bool {
         // TODO:(schema-filter) optimize for speed to avoid recomputing the underlying contains?
         self.flavour
             .contains_table(&self.filter.external_tables, table.namespace(), table.name())
