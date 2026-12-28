@@ -1,0 +1,13 @@
+{
+  "modelName": "Publication",
+  "action": "findMany",
+  "query": {
+    "arguments": {
+      "orderBy": [{ "guid": "asc" }],
+      "take": 10
+    },
+    "selection": {
+      "guid": true
+    }
+  }
+}
