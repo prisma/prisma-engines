@@ -27,7 +27,12 @@ impl Model {
                     .expect("primary identifier must consist of scalar fields")
                     .id
             })),
-            None if self.walker().ast_model().is_view() => Either::Right(self.walker().scalar_fields().map(|sf| sf.id)),
+            None if self.walker().ast_model().is_view() => Either::Right(
+                self.walker()
+                    .scalar_fields()
+                    .filter(|sf| !sf.is_unsupported())
+                    .map(|sf| sf.id),
+            ),
             None => panic!("model must have at least one unique criterion"),
         }
     }
