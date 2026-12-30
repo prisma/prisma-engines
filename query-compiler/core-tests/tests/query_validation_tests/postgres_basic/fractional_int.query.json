@@ -1,0 +1,14 @@
+{
+    "action": "findMany",
+    "modelName": "User",
+    "query": {
+        "arguments": {
+            "where": {
+                "id": 10.5
+            }
+        },
+        "selection": {
+            "$scalars": true
+        }
+    }
+}
