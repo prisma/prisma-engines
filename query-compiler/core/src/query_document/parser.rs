@@ -448,14 +448,28 @@ impl QueryDocumentParser {
             // Float coercion matchers
             (PrismaValue::Float(f), ScalarType::Float) => Ok(PrismaValue::Float(f)),
             (PrismaValue::Float(f), ScalarType::Decimal) => Ok(PrismaValue::Float(f)),
-            (PrismaValue::Float(f), ScalarType::Int) => match f.to_i64() {
-                Some(converted) => Ok(PrismaValue::Int(converted)),
-                None => Err(ValidationError::value_too_large(
-                    selection_path.segments(),
-                    argument_path.segments(),
-                    f.to_string(),
-                )),
-            },
+            // Integral floats (e.g. `10.0` coming from JSON) are accepted as `Int`,
+            // but a fractional value must not be silently truncated to an integer.
+            (PrismaValue::Float(f), ScalarType::Int) => {
+                if !f.is_integer() {
+                    Err(ValidationError::invalid_argument_value(
+                        selection_path.segments(),
+                        argument_path.segments(),
+                        f.to_string(),
+                        "Int",
+                        None,
+                    ))
+                } else {
+                    match f.to_i64() {
+                        Some(converted) => Ok(PrismaValue::Int(converted)),
+                        None => Err(ValidationError::value_too_large(
+                            selection_path.segments(),
+                            argument_path.segments(),
+                            f.to_string(),
+                        )),
+                    }
+                }
+            }
 
             // UUID coercion matchers
             (PrismaValue::Uuid(uuid), ScalarType::String) => Ok(PrismaValue::String(uuid.to_string())),
@@ -1212,7 +1226,7 @@ impl fmt::Display for Path {
 
 #[cfg(test)]
 mod tests {
-    use super::Path;
+    use super::*;
 
     #[test]
     fn test_path_segments() {
@@ -1248,5 +1262,31 @@ mod tests {
             .add("b".to_string())
             .add("c".to_string());
         assert_eq!(path.parent().parent().parent().segments(), Vec::<&str>::new());
+    }
+
+    fn parse_int(value: &str) -> QueryParserResult<PrismaValue> {
+        let decimal = BigDecimal::from_str(value).unwrap();
+        QueryDocumentParser::new().parse_scalar(
+            &Path::default().add("findManyUser".to_string()),
+            &Path::default().add("where".to_string()).add("id".to_string()),
+            PrismaValue::Float(decimal.clone()),
+            ScalarType::Int,
+            &ArgumentValue::float(decimal),
+            true,
+        )
+    }
+
+    #[test]
+    fn fractional_float_is_not_truncated_to_int() {
+        let err = parse_int("10.5").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid argument value. `10.5` is not a valid `Int`"
+        );
+    }
+
+    #[test]
+    fn integral_float_is_accepted_as_int() {
+        assert_eq!(parse_int("10.0").unwrap(), PrismaValue::Int(10));
     }
 }
