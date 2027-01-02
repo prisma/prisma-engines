@@ -28,9 +28,11 @@ impl RelationFilter {
     pub fn can_batch(&self) -> bool {
         match self.condition {
             RelationCondition::EveryRelatedRecord | RelationCondition::NoRelatedRecord => false,
-            RelationCondition::AtLeastOneRelatedRecord | RelationCondition::ToOneRelatedRecord => {
-                self.nested_filter.can_batch()
+            // A record with related records in two chunks would match in both.
+            RelationCondition::AtLeastOneRelatedRecord => {
+                self.nested_filter.can_batch() && !self.nested_filter.has_in_list()
             }
+            RelationCondition::ToOneRelatedRecord => self.nested_filter.can_batch(),
         }
     }
 

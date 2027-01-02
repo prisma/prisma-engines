@@ -102,10 +102,27 @@ impl Filter {
         match self {
             Self::Scalar(sf) => sf.can_batch(),
             Self::And(filters) => filters.iter().all(|f| f.can_batch()),
-            Self::Or(filters) => filters.iter().all(|f| f.can_batch()),
+            // Every chunk keeps the other branches, so a row that matches one of them would be
+            // matched once per chunk.
+            Self::Or(filters) => match filters.as_slice() {
+                [filter] => filter.can_batch(),
+                _ => filters.iter().all(|f| f.can_batch() && !f.has_in_list()),
+            },
             Self::Not(_) => false,
             Self::Relation(rf) => rf.can_batch(),
             _ => true,
+        }
+    }
+
+    /// Returns `true` if the filter contains an `IN` list, which the client splits into
+    /// separate statements when the query is chunkable.
+    pub fn has_in_list(&self) -> bool {
+        match self {
+            Self::Scalar(sf) => matches!(sf.condition, ScalarCondition::In(_)),
+            Self::And(filters) | Self::Or(filters) | Self::Not(filters) => filters.iter().any(|f| f.has_in_list()),
+            Self::Relation(rf) => rf.nested_filter.has_in_list(),
+            Self::Aggregation(af) => af.filter().has_in_list(),
+            _ => false,
         }
     }
 

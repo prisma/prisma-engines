@@ -52,6 +52,10 @@ fn chunkable_flags(value: &Value, flags: &mut Vec<bool>) {
 }
 
 fn flags(model: &str, action: &str, filter: Value) -> Vec<bool> {
+    flags_with(model, action, filter, json!({}))
+}
+
+fn flags_with(model: &str, action: &str, filter: Value, extra_arguments: Value) -> Vec<bool> {
     let list = json!({ "$type": "Param", "value": { "name": "ids", "type": "List", "inner": { "type": "Int" } } });
     let filter = serde_json::to_string(&filter)
         .unwrap()
@@ -61,6 +65,9 @@ fn flags(model: &str, action: &str, filter: Value) -> Vec<bool> {
     let mut arguments = json!({ "where": filter });
     if action == "updateMany" {
         arguments["data"] = json!({ "title": "new" });
+    }
+    for (key, value) in extra_arguments.as_object().unwrap() {
+        arguments[key] = value.clone();
     }
     let compiled = compile(json!({
         "modelName": model,
@@ -108,12 +115,67 @@ fn none_and_every_relation_filters_are_not_chunkable() {
 }
 
 #[test]
-fn some_relation_filter_stays_chunkable() {
-    let flags = flags(
-        "User",
-        "findMany",
-        json!({ "posts": { "some": { "id": { "in": "$LIST" } } } }),
-    );
+fn some_relation_filter_with_in_list_is_not_chunkable() {
+    for action in ["findMany", "deleteMany", "updateMany"] {
+        let data = if action == "updateMany" {
+            json!({ "data": { "email": "new" } })
+        } else {
+            json!({})
+        };
+        let flags = flags_with(
+            "User",
+            action,
+            json!({ "posts": { "some": { "id": { "in": "$LIST" } } } }),
+            data,
+        );
+        assert!(!flags.is_empty(), "{action}");
+        assert!(flags.iter().all(|f| !*f), "{action}: {flags:?}");
+    }
+}
+
+#[test]
+fn some_relation_filter_without_in_list_stays_chunkable() {
+    let filter = json!({ "id": { "in": "$LIST" }, "posts": { "some": { "title": "a" } } });
+    let flags = flags("User", "deleteMany", filter);
     assert!(!flags.is_empty());
     assert!(flags.iter().all(|f| *f), "{flags:?}");
+}
+
+#[test]
+fn or_with_in_list_branch_is_not_chunkable() {
+    for action in ["findMany", "deleteMany", "updateMany"] {
+        let filter = json!({ "OR": [{ "id": { "in": "$LIST" } }, { "title": "a" }] });
+        let flags = flags("Post", action, filter);
+        assert!(!flags.is_empty(), "{action}");
+        assert!(flags.iter().all(|f| !*f), "{action}: {flags:?}");
+    }
+}
+
+#[test]
+fn or_without_in_list_stays_chunkable() {
+    let filter = json!({ "id": { "in": "$LIST" }, "OR": [{ "title": "a" }, { "title": "b" }] });
+    let flags = flags("Post", "deleteMany", filter);
+    assert!(!flags.is_empty());
+    assert!(flags.iter().all(|f| *f), "{flags:?}");
+}
+
+#[test]
+fn single_branch_or_with_in_list_stays_chunkable() {
+    let flags = flags("Post", "deleteMany", json!({ "OR": [{ "id": { "in": "$LIST" } }] }));
+    assert!(!flags.is_empty());
+    assert!(flags.iter().all(|f| *f), "{flags:?}");
+}
+
+#[test]
+fn writes_with_limit_are_not_chunkable() {
+    for action in ["deleteMany", "updateMany"] {
+        let flags = flags_with(
+            "Post",
+            action,
+            json!({ "id": { "in": "$LIST" } }),
+            json!({ "limit": 5 }),
+        );
+        assert!(!flags.is_empty(), "{action}");
+        assert!(flags.iter().all(|f| !*f), "{action}: {flags:?}");
+    }
 }
