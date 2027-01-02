@@ -369,7 +369,13 @@ impl<'a, V: Visitor<'a>> QueryBuilder for SqlQueryBuilder<'a, V> {
         selected_fields: Option<&FieldSelection>,
         limit: Option<usize>,
     ) -> Result<Vec<DbQuery>, Box<dyn std::error::Error + Send + Sync>> {
-        let chunkable = Chunkable::from(&record_filter.filter);
+        // Every chunk would get its own `LIMIT`. With selectors, the ids are already trimmed to
+        // `limit` in memory, so the chunks can't match more than `limit` rows in total.
+        let chunkable = if limit.is_some() && record_filter.selectors.is_none() {
+            Chunkable::No
+        } else {
+            Chunkable::from(&record_filter.filter)
+        };
         let projection = selected_fields.map(ModelProjection::from);
         write::generate_update_statements(model, record_filter, args, projection.as_ref(), limit, &self.context)
             .into_iter()
@@ -477,7 +483,13 @@ impl<'a, V: Visitor<'a>> QueryBuilder for SqlQueryBuilder<'a, V> {
         record_filter: RecordFilter,
         limit: Option<usize>,
     ) -> Result<Vec<DbQuery>, Box<dyn std::error::Error + Send + Sync>> {
-        let chunkable = Chunkable::from(&record_filter.filter);
+        // Every chunk would get its own `LIMIT`. With selectors, the ids are already trimmed to
+        // `limit` in memory, so the chunks can't match more than `limit` rows in total.
+        let chunkable = if limit.is_some() && record_filter.selectors.is_none() {
+            Chunkable::No
+        } else {
+            Chunkable::from(&record_filter.filter)
+        };
         let queries = write::generate_delete_statements(model, record_filter, limit, &self.context)
             .into_iter()
             .map(|q| self.convert_query(q, chunkable))
