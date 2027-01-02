@@ -10,7 +10,11 @@ use sql_query_builder::{Context, SqlQueryBuilder};
 use std::sync::Arc;
 
 fn compile(query: Value) -> Value {
-    let schema = psl::validate_without_extensions(include_str!("data/schema.prisma").into());
+    compile_with_schema(include_str!("data/schema.prisma"), query)
+}
+
+fn compile_with_schema(schema: &str, query: Value) -> Value {
+    let schema = psl::validate_without_extensions(schema.into());
     assert!(!schema.diagnostics.has_errors(), "{:?}", schema.diagnostics);
     let query_schema = Arc::new(query_core::schema::build(Arc::new(schema), true));
 
@@ -157,6 +161,94 @@ fn or_without_in_list_stays_chunkable() {
     let flags = flags("Post", "deleteMany", filter);
     assert!(!flags.is_empty());
     assert!(flags.iter().all(|f| *f), "{flags:?}");
+}
+
+#[test]
+fn or_with_field_ref_in_stays_chunkable() {
+    let schema = r#"
+        datasource db {
+          provider = "postgresql"
+        }
+
+        model Score {
+          id     Int   @id
+          value  Int
+          values Int[]
+        }
+    "#;
+    let list = json!({ "$type": "Param", "value": { "name": "ids", "type": "List", "inner": { "type": "Int" } } });
+    let field_ref = json!({ "$type": "FieldRef", "value": { "_ref": "values", "_container": "Score" } });
+    let compiled = compile_with_schema(
+        schema,
+        json!({
+            "modelName": "Score",
+            "action": "deleteMany",
+            "query": {
+                "arguments": {
+                    "where": {
+                        "id": { "in": list },
+                        "OR": [{ "value": { "in": field_ref } }, { "value": 1 }],
+                    }
+                },
+                "selection": { "$scalars": true },
+            },
+        }),
+    );
+
+    let mut flags = Vec::new();
+    chunkable_flags(&compiled, &mut flags);
+    assert!(!flags.is_empty());
+    assert!(flags.iter().all(|f| *f), "{flags:?}");
+}
+
+fn nested_read_flags(relation: &str, nested_where: Value) -> Vec<bool> {
+    let list = json!({ "$type": "Param", "value": { "name": "ids", "type": "List", "inner": { "type": "Int" } } });
+    let nested_where = serde_json::to_string(&nested_where)
+        .unwrap()
+        .replace("\"$LIST\"", &list.to_string());
+    let nested_where: Value = serde_json::from_str(&nested_where).unwrap();
+
+    let (model, related) = match relation {
+        "posts" => ("User", "posts"),
+        "categories" => ("Post", "categories"),
+        _ => unreachable!(),
+    };
+    let compiled = compile(json!({
+        "modelName": model,
+        "action": "findMany",
+        "query": {
+            "arguments": { "relationLoadStrategy": "query" },
+            "selection": {
+                "$scalars": true,
+                related: { "arguments": { "where": nested_where }, "selection": { "$scalars": true } },
+            },
+        },
+    }));
+
+    let mut flags = Vec::new();
+    chunkable_flags(&compiled, &mut flags);
+    flags
+}
+
+#[test]
+fn nested_read_without_in_list_keeps_parent_ids_chunkable() {
+    // One-to-many and many-to-many relation loads both filter by the parent ids.
+    for relation in ["posts", "categories"] {
+        let flags = nested_read_flags(relation, json!({ "OR": [{ "id": 1 }, { "id": 2 }] }));
+        assert_eq!(flags.len(), 2, "{relation}: {flags:?}");
+        assert!(flags.iter().all(|f| *f), "{relation}: {flags:?}");
+    }
+}
+
+#[test]
+fn nested_read_with_in_list_in_or_is_not_chunkable() {
+    // The parent-id list and the nested list share one `chunkable` flag, and the client splits
+    // whichever list is longest, so the nested statement can't be split at all.
+    for relation in ["posts", "categories"] {
+        let flags = nested_read_flags(relation, json!({ "OR": [{ "id": { "in": "$LIST" } }, { "id": 2 }] }));
+        assert_eq!(flags.len(), 2, "{relation}: {flags:?}");
+        assert_eq!(flags.iter().filter(|f| !**f).count(), 1, "{relation}: {flags:?}");
+    }
 }
 
 #[test]

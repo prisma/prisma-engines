@@ -115,10 +115,14 @@ impl Filter {
     }
 
     /// Returns `true` if the filter contains an `IN` list, which the client splits into
-    /// separate statements when the query is chunkable.
+    /// separate statements when the query is chunkable. An `IN` against a field reference is
+    /// rendered as `= ANY(column)` and has no list to split.
     pub fn has_in_list(&self) -> bool {
         match self {
-            Self::Scalar(sf) => matches!(sf.condition, ScalarCondition::In(_)),
+            Self::Scalar(sf) => matches!(
+                sf.condition,
+                ScalarCondition::In(ConditionListValue::List(_) | ConditionListValue::Placeholder(_))
+            ),
             Self::And(filters) | Self::Or(filters) | Self::Not(filters) => filters.iter().any(|f| f.has_in_list()),
             Self::Relation(rf) => rf.nested_filter.has_in_list(),
             Self::Aggregation(af) => af.filter().has_in_list(),
