@@ -369,8 +369,9 @@ impl<'a, V: Visitor<'a>> QueryBuilder for SqlQueryBuilder<'a, V> {
         selected_fields: Option<&FieldSelection>,
         limit: Option<usize>,
     ) -> Result<Vec<DbQuery>, Box<dyn std::error::Error + Send + Sync>> {
-        // Every chunk would get its own `LIMIT`.
-        let chunkable = if limit.is_some() {
+        // Every chunk would get its own `LIMIT`. With selectors, the ids are already trimmed to
+        // `limit` in memory, so the chunks can't match more than `limit` rows in total.
+        let chunkable = if limit.is_some() && record_filter.selectors.is_none() {
             Chunkable::No
         } else {
             Chunkable::from(&record_filter.filter)
@@ -482,8 +483,9 @@ impl<'a, V: Visitor<'a>> QueryBuilder for SqlQueryBuilder<'a, V> {
         record_filter: RecordFilter,
         limit: Option<usize>,
     ) -> Result<Vec<DbQuery>, Box<dyn std::error::Error + Send + Sync>> {
-        // Every chunk would get its own `LIMIT`.
-        let chunkable = if limit.is_some() {
+        // Every chunk would get its own `LIMIT`. With selectors, the ids are already trimmed to
+        // `limit` in memory, so the chunks can't match more than `limit` rows in total.
+        let chunkable = if limit.is_some() && record_filter.selectors.is_none() {
             Chunkable::No
         } else {
             Chunkable::from(&record_filter.filter)

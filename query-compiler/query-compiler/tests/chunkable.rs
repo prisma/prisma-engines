@@ -201,6 +201,50 @@ fn or_with_field_ref_in_stays_chunkable() {
     assert!(flags.iter().all(|f| *f), "{flags:?}");
 }
 
+#[test]
+fn limited_writes_with_selectors_stay_chunkable() {
+    // With emulated referential actions the ids are read first and trimmed to `limit` in memory.
+    let schema = r#"
+        datasource db {
+          provider     = "postgresql"
+          relationMode = "prisma"
+        }
+
+        model Author {
+          id    Int    @id
+          books Book[]
+        }
+
+        model Book {
+          id       Int    @id
+          authorId Int
+          author   Author @relation(fields: [authorId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+          @@index([authorId])
+        }
+    "#;
+    let list = json!({ "$type": "Param", "value": { "name": "ids", "type": "List", "inner": { "type": "Int" } } });
+    for (action, data) in [("deleteMany", None), ("updateMany", Some(json!({ "id": 7 })))] {
+        let mut arguments = json!({ "where": { "id": { "in": list } }, "limit": 5 });
+        if let Some(data) = data {
+            arguments["data"] = data;
+        }
+        let compiled = compile_with_schema(
+            schema,
+            json!({
+                "modelName": "Author",
+                "action": action,
+                "query": { "arguments": arguments, "selection": { "$scalars": true } },
+            }),
+        );
+
+        let mut flags = Vec::new();
+        chunkable_flags(&compiled, &mut flags);
+        assert!(flags.len() > 1, "{action}: {flags:?}");
+        assert!(flags.iter().all(|f| *f), "{action}: {flags:?}");
+    }
+}
+
 fn nested_read_flags(relation: &str, nested_where: Value) -> Vec<bool> {
     let list = json!({ "$type": "Param", "value": { "name": "ids", "type": "List", "inner": { "type": "Int" } } });
     let nested_where = serde_json::to_string(&nested_where)
